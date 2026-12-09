@@ -1,0 +1,32 @@
+# Global line-ending enforcement (auto-detects binary files safely)
+* text=auto eol=lf
+
+# Contextual diff headers for code reviews
+*.cpp                   diff=cpp
+*.hpp                   diff=cpp
+*.h                     diff=cpp
+*.inl                   diff=cpp
+
+# Binary safety net
+*.png                   binary
+*.jpg                   binary
+*.jpeg                  binary
+*.gif                   binary
+*.webp                  binary
+*.ico                   binary
+*.woff                  binary
+*.woff2                 binary
+*.db                    binary
+*.sqlite                binary
+*.sqlite3               binary
+*.pem                   binary
+*.zip                   binary
+
+# Strip internal tooling from downloaded release archives
+.github/                export-ignore
+.vscode/                export-ignore
+.gitattributes          export-ignore
+.gitignore              export-ignore
+.editorconfig           export-ignore
+Dockerfile              export-ignore
+.dockerignore           export-ignore
