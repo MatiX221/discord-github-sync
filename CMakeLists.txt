@@ -1,16 +1,68 @@
 cmake_minimum_required(VERSION 3.22)
 project(discord-github-sync VERSION 0.1.0 LANGUAGES C CXX)
 
+if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE "Debug" CACHE STRING "Build type (Debug, Release, RelWithDebInfo)" FORCE)
+endif()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+option(ENABLE_LTO "Enable link-time optimization (LTO/IPO) for Release builds" ON)
 option(ENABLE_POSTGRES "Enable PostgreSQL database backend" OFF)
 option(ENABLE_MYSQL "Enable MySQL database backend" OFF)
 option(ENABLE_MONGODB "Enable MongoDB database backend" OFF)
 option(BUILD_TESTS "Build unit tests" OFF)
 
 find_package(Threads REQUIRED)
+
+set(SYNCBOT_IPO_SUPPORTED FALSE)
+if(ENABLE_LTO)
+  include(CheckIPOSupported)
+  check_ipo_supported(RESULT SYNCBOT_IPO_SUPPORTED OUTPUT SYNCBOT_IPO_ERROR)
+  if(NOT SYNCBOT_IPO_SUPPORTED)
+    message(STATUS "LTO/IPO not supported by toolchain: ${SYNCBOT_IPO_ERROR}")
+  endif()
+endif()
+
+add_library(sync_build_options INTERFACE)
+target_compile_options(sync_build_options INTERFACE
+  $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /utf-8>
+  $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -Wpedantic>
+
+  # Dev (Debug): no optimizations, full debug info
+  $<$<AND:$<CONFIG:Debug>,$<CXX_COMPILER_ID:MSVC>>:/Od /Zi /RTC1>
+  $<$<AND:$<CONFIG:Debug>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-O0 -g3 -fno-omit-frame-pointer>
+
+  # Prod (Release / RelWithDebInfo): O2 optimizations
+  $<$<AND:$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>,$<CXX_COMPILER_ID:MSVC>>:/O2 /Oi>
+  $<$<AND:$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-O2>
+  $<$<AND:$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>,$<CXX_COMPILER_ID:GNU>>:-ffat-lto-objects>
+  $<$<AND:$<CONFIG:RelWithDebInfo>,$<CXX_COMPILER_ID:MSVC>>:/Zi>
+  $<$<AND:$<CONFIG:RelWithDebInfo>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-g>
+)
+target_compile_definitions(sync_build_options INTERFACE
+  $<$<CONFIG:Debug>:SYNCBOT_BUILD_DEV=1>
+  $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:NDEBUG>
+  $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:SYNCBOT_BUILD_PROD=1>
+)
+target_link_options(sync_build_options INTERFACE
+  $<$<AND:$<CONFIG:Release>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-s>
+)
+
+function(syncbot_apply_build_profile target_name)
+  target_link_libraries(${target_name} PRIVATE sync_build_options)
+  set_target_properties(${target_name} PROPERTIES
+    INTERPROCEDURAL_OPTIMIZATION_DEBUG FALSE
+  )
+  if(SYNCBOT_IPO_SUPPORTED)
+    set_target_properties(${target_name} PROPERTIES
+      INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE
+      INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO TRUE
+    )
+  endif()
+endfunction()
 
 add_library(sync_models INTERFACE)
 target_include_directories(sync_models INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -21,6 +73,7 @@ list(FILTER SYNC_LIB_SOURCES EXCLUDE REGEX ".*[/\\\\]main\\.cpp$")
 
 if(SYNC_LIB_SOURCES)
   add_library(sync_bot_lib STATIC ${SYNC_LIB_SOURCES})
+  syncbot_apply_build_profile(sync_bot_lib)
   target_link_libraries(sync_bot_lib
     PUBLIC
       sync_models
@@ -85,6 +138,7 @@ endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
   add_executable(discord-github-sync "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
+  syncbot_apply_build_profile(discord-github-sync)
   target_link_libraries(discord-github-sync PRIVATE sync_models Threads::Threads)
   if(TARGET sync_bot_lib)
     target_link_libraries(discord-github-sync PRIVATE sync_bot_lib)
