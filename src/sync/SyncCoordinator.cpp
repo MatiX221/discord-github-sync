@@ -133,8 +133,12 @@ std::string strip_issue_prefix(const std::string& thread_title, int number) {
   return thread_title;
 }
 
-std::string discord_ordering_key(uint64_t thread_id) {
-  return "dc:" + std::to_string(thread_id);
+std::string discord_to_github_key(uint64_t thread_id) {
+  return "dc2gh:" + std::to_string(thread_id);
+}
+
+std::string discord_to_discord_key(uint64_t thread_id) {
+  return "dc2dc:" + std::to_string(thread_id);
 }
 
 std::string github_ordering_key(const std::string& repo, int number, uint64_t forum_channel_id) {
@@ -381,6 +385,7 @@ void SyncCoordinator::handle_bind_command(const dpp::slashcommand_t& event) {
   if (prs_ch.has_value()) {
     msg += "\n• Pull Requests → <#" + std::to_string(*prs_ch) + ">";
   }
+  msg += "\n*(Ensure your PAT has `Issues` and `Pull requests` Read and write permissions.)*";
   event.edit_original_response(dpp::message(msg));
 }
 
@@ -489,7 +494,7 @@ void SyncCoordinator::handle_close_or_reopen_command(const dpp::slashcommand_t& 
   if (reason.has_value()) {
     gh_payload["state_reason"] = *reason;
   }
-  outbox_worker_.enqueue(discord_ordering_key(thread_id), TargetPlatform::GitHub,
+  outbox_worker_.enqueue(discord_to_github_key(thread_id), TargetPlatform::GitHub,
                          OutboxAction::SetIssueState, gh_payload.dump());
 
   json dc_payload = {
@@ -498,7 +503,7 @@ void SyncCoordinator::handle_close_or_reopen_command(const dpp::slashcommand_t& 
       {"archived", closing},
       {"locked", closing},
   };
-  outbox_worker_.enqueue(discord_ordering_key(thread_id), TargetPlatform::Discord,
+  outbox_worker_.enqueue(discord_to_discord_key(thread_id), TargetPlatform::Discord,
                          OutboxAction::UpdateDiscordThread, dc_payload.dump());
 
   const std::string kind =
@@ -522,6 +527,21 @@ void SyncCoordinator::handle_status_command(const dpp::slashcommand_t& event) {
   std::ostringstream oss;
   oss << "**GitHub Sync Status**\n";
   oss << "• Outbox queue: `" << pending_jobs << "` pending, `" << failed_jobs << "` halted\n";
+
+  if (failed_jobs > 0) {
+    const auto failed = db_.find_failed_jobs(config_.outbox_max_retries, 3);
+    if (!failed.empty()) {
+      oss << "\n**Recent Halted Errors:**\n";
+      for (const auto& j : failed) {
+        std::string err = j.last_error;
+        if (err.size() > 180) {
+          err.resize(177);
+          err += "...";
+        }
+        oss << "• `#" << j.id << " " << outbox_action_to_string(j.action) << "`: " << err << "\n";
+      }
+    }
+  }
 
   if (bindings.empty()) {
     oss << "• No repositories bound in this server yet. Use `/bind` to link one.";
@@ -693,7 +713,7 @@ void SyncCoordinator::on_discord_thread_create(const DiscordThreadEvent& event) 
          "Pull Requests must be opened directly on GitHub (`" + repo +
              "`). Archiving this thread."},
     };
-    outbox_worker_.enqueue(discord_ordering_key(event.thread_id), TargetPlatform::Discord,
+    outbox_worker_.enqueue(discord_to_discord_key(event.thread_id), TargetPlatform::Discord,
                            OutboxAction::PostDiscordMessage, notice.dump());
     json archive = {
         {"thread_id", event.thread_id},
@@ -701,7 +721,7 @@ void SyncCoordinator::on_discord_thread_create(const DiscordThreadEvent& event) 
         {"archived", true},
         {"locked", true},
     };
-    outbox_worker_.enqueue(discord_ordering_key(event.thread_id), TargetPlatform::Discord,
+    outbox_worker_.enqueue(discord_to_discord_key(event.thread_id), TargetPlatform::Discord,
                            OutboxAction::UpdateDiscordThread, archive.dump());
     return;
   }
@@ -760,7 +780,7 @@ void SyncCoordinator::on_discord_message_create(const DiscordMessageEvent& event
         {"applied_tags_json", TagSyncMapper::serialize_tags_json(pending->applied_tags)},
         {"content_hash", MarkdownTranslator::content_hash(gh_body)},
     };
-    outbox_worker_.enqueue(discord_ordering_key(event.channel_id), TargetPlatform::GitHub,
+    outbox_worker_.enqueue(discord_to_github_key(event.channel_id), TargetPlatform::GitHub,
                            OutboxAction::CreateIssue, payload.dump());
     return;
   }
@@ -797,7 +817,7 @@ void SyncCoordinator::on_discord_message_create(const DiscordMessageEvent& event
       {"body", gh_comment},
       {"content_hash", MarkdownTranslator::content_hash(gh_comment)},
   };
-  outbox_worker_.enqueue(discord_ordering_key(event.channel_id), TargetPlatform::GitHub,
+  outbox_worker_.enqueue(discord_to_github_key(event.channel_id), TargetPlatform::GitHub,
                          OutboxAction::CreateComment, payload.dump());
 }
 
@@ -842,7 +862,7 @@ void SyncCoordinator::on_discord_message_update(const DiscordMessageEvent& event
         {"number", thread_opt->number},
         {"body", gh_text},
     };
-    outbox_worker_.enqueue(discord_ordering_key(thread_opt->thread_id), TargetPlatform::GitHub,
+    outbox_worker_.enqueue(discord_to_github_key(thread_opt->thread_id), TargetPlatform::GitHub,
                            OutboxAction::EditIssueOrStarter, payload.dump());
   } else if (msg_opt->github_comment_id.has_value()) {
     json payload = {
@@ -851,7 +871,7 @@ void SyncCoordinator::on_discord_message_update(const DiscordMessageEvent& event
         {"comment_id", *msg_opt->github_comment_id},
         {"body", gh_text},
     };
-    outbox_worker_.enqueue(discord_ordering_key(thread_opt->thread_id), TargetPlatform::GitHub,
+    outbox_worker_.enqueue(discord_to_github_key(thread_opt->thread_id), TargetPlatform::GitHub,
                            OutboxAction::EditComment, payload.dump());
   }
 }
@@ -870,7 +890,7 @@ void SyncCoordinator::on_discord_message_delete(const DiscordMessageDeleteEvent&
         {"repo", thread_opt->repo_full_name},
         {"comment_id", *msg_opt->github_comment_id},
     };
-    outbox_worker_.enqueue(discord_ordering_key(thread_opt->thread_id), TargetPlatform::GitHub,
+    outbox_worker_.enqueue(discord_to_github_key(thread_opt->thread_id), TargetPlatform::GitHub,
                            OutboxAction::DeleteComment, payload.dump());
   }
 }
@@ -893,7 +913,7 @@ void SyncCoordinator::on_discord_thread_update(const DiscordThreadEvent& event) 
         {"number", thread_opt->number},
         {"state", issue_state_to_string(desired_state)},
     };
-    outbox_worker_.enqueue(discord_ordering_key(thread_opt->thread_id), TargetPlatform::GitHub,
+    outbox_worker_.enqueue(discord_to_github_key(thread_opt->thread_id), TargetPlatform::GitHub,
                            OutboxAction::SetIssueState, payload.dump());
   }
 
@@ -907,7 +927,7 @@ void SyncCoordinator::on_discord_thread_update(const DiscordThreadEvent& event) 
         {"number", thread_opt->number},
         {"title", strip_issue_prefix(event.name, thread_opt->number)},
     };
-    outbox_worker_.enqueue(discord_ordering_key(thread_opt->thread_id), TargetPlatform::GitHub,
+    outbox_worker_.enqueue(discord_to_github_key(thread_opt->thread_id), TargetPlatform::GitHub,
                            OutboxAction::EditIssueOrStarter, payload.dump());
   }
 
@@ -925,7 +945,7 @@ void SyncCoordinator::on_discord_thread_update(const DiscordThreadEvent& event) 
         {"number", thread_opt->number},
         {"labels", labels},
     };
-    outbox_worker_.enqueue(discord_ordering_key(thread_opt->thread_id), TargetPlatform::GitHub,
+    outbox_worker_.enqueue(discord_to_github_key(thread_opt->thread_id), TargetPlatform::GitHub,
                            OutboxAction::SyncLabels, payload.dump());
   }
 

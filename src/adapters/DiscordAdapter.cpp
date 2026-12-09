@@ -292,6 +292,9 @@ DiscordSimpleResult DiscordAdapter::edit_thread(
           res.ok = true;
         } else {
           res.error_message = "Discord PATCH thread HTTP " + std::to_string(http.status);
+          if (!http.body.empty()) {
+            res.error_message += ": " + http.body;
+          }
           if (http.status == 429 || http.status >= 500 || http.status == 0) {
             res.retryable = true;
             if (http.ratelimit_retry_after > 0) {

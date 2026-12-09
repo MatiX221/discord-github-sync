@@ -943,7 +943,8 @@ std::optional<OutboxJob> SqliteSyncDatabase::claim_next_ready_job(int64_t now_ep
     SELECT j.id, j.ordering_key, j.platform, j.action, j.payload_json, j.attempts, j.next_run_at, j.last_error, j.created_at
     FROM outbox_jobs j
     WHERE j.id = (
-      SELECT MIN(j2.id) FROM outbox_jobs j2 WHERE j2.ordering_key = j.ordering_key
+      SELECT MIN(j2.id) FROM outbox_jobs j2
+      WHERE j2.ordering_key = j.ordering_key AND j2.attempts < ?1
     )
     AND j.attempts < ?1
     AND j.next_run_at <= ?2
@@ -993,6 +994,35 @@ size_t SqliteSyncDatabase::failed_job_count(int max_attempts) {
     return static_cast<size_t>(st.col_int64(0));
   }
   return 0;
+}
+
+std::vector<OutboxJob> SqliteSyncDatabase::find_failed_jobs(int max_attempts, size_t limit) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  Statement st(db_, R"sql(
+    SELECT id, ordering_key, platform, action, payload_json, attempts, next_run_at, last_error, created_at
+    FROM outbox_jobs
+    WHERE attempts >= ?1
+    ORDER BY id DESC
+    LIMIT ?2;
+  )sql");
+  st.bind_int(1, max_attempts);
+  st.bind_int64(2, static_cast<int64_t>(limit));
+
+  std::vector<OutboxJob> out;
+  while (st.step_row()) {
+    OutboxJob job;
+    job.id = st.col_int64(0);
+    job.ordering_key = st.col_text(1);
+    job.platform = target_platform_from_string(st.col_text(2));
+    job.action = outbox_action_from_string(st.col_text(3));
+    job.payload_json = st.col_text(4);
+    job.attempts = st.col_int(5);
+    job.next_run_at = st.col_int64(6);
+    job.last_error = st.col_text(7);
+    job.created_at = st.col_int64(8);
+    out.push_back(std::move(job));
+  }
+  return out;
 }
 
 }  // namespace syncbot

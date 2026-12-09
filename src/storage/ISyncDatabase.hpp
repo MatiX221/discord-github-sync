@@ -94,6 +94,7 @@ public:
   virtual void complete_job(int64_t job_id) = 0;
   virtual size_t pending_job_count() = 0;
   virtual size_t failed_job_count(int max_attempts) = 0;
+  virtual std::vector<OutboxJob> find_failed_jobs(int max_attempts, size_t limit = 5) = 0;
 };
 
 }  // namespace syncbot

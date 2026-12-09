@@ -88,6 +88,7 @@ public:
   void complete_job(int64_t job_id) override;
   size_t pending_job_count() override;
   size_t failed_job_count(int max_attempts) override;
+  std::vector<OutboxJob> find_failed_jobs(int max_attempts, size_t limit = 5) override;
 
 private:
   void exec_sql(const char* sql);

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <iostream>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -149,11 +150,20 @@ void OutboxWorker::process_job(const OutboxJob& job) {
     case JobExecutionResult::Outcome::RetryableFailure: {
       const int next_attempts = job.attempts + 1;
       const int64_t delay = compute_backoff_seconds(next_attempts, result.retry_after_seconds);
+      std::cerr << "[outbox] job #" << job.id << " (" << outbox_action_to_string(job.action)
+                << " -> " << target_platform_to_string(job.platform)
+                << ", key=" << job.ordering_key << ") attempt " << next_attempts << "/"
+                << max_retries_ << " failed (retry in " << delay << "s): "
+                << result.error_message << std::endl;
       db_.update_job_retry(job.id, next_attempts, current_epoch_seconds() + delay,
                            result.error_message);
       break;
     }
     case JobExecutionResult::Outcome::PermanentFailure:
+      std::cerr << "[outbox] job #" << job.id << " (" << outbox_action_to_string(job.action)
+                << " -> " << target_platform_to_string(job.platform)
+                << ", key=" << job.ordering_key << ") permanently halted: "
+                << result.error_message << std::endl;
       db_.update_job_retry(job.id, max_retries_, current_epoch_seconds(),
                            result.error_message);
       break;
