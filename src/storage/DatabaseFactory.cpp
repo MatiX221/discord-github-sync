@@ -5,6 +5,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 #include "config/AppConfig.hpp"
 #include "storage/ISyncDatabase.hpp"
@@ -12,29 +13,62 @@
 
 namespace syncbot {
 
-std::unique_ptr<ISyncDatabase> DatabaseFactory::create(const AppConfig& config) {
-  std::string driver = config.db_driver;
-  std::transform(driver.begin(), driver.end(), driver.begin(), [](unsigned char c) {
+namespace {
+
+std::string to_lower_ascii(std::string_view sv) {
+  std::string out(sv);
+  std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) {
     return static_cast<char>(std::tolower(c));
   });
+  return out;
+}
+
+bool starts_with_icase(std::string_view sv, std::string_view prefix) {
+  if (sv.size() < prefix.size()) {
+    return false;
+  }
+  return to_lower_ascii(sv.substr(0, prefix.size())) == to_lower_ascii(prefix);
+}
+
+std::string infer_driver_from_uri(std::string_view uri) {
+  if (starts_with_icase(uri, "postgres://") || starts_with_icase(uri, "postgresql://")) {
+    return "postgres";
+  }
+  if (starts_with_icase(uri, "mysql://")) {
+    return "mysql";
+  }
+  if (starts_with_icase(uri, "mongodb://") || starts_with_icase(uri, "mongodb+srv://")) {
+    return "mongodb";
+  }
+  return "sqlite";
+}
+
+std::string strip_sqlite_scheme(std::string_view uri) {
+  if (starts_with_icase(uri, "sqlite://")) {
+    return std::string(uri.substr(9));
+  }
+  return std::string(uri);
+}
+
+}  // namespace
+
+std::unique_ptr<ISyncDatabase> DatabaseFactory::create(const AppConfig& config) {
+  std::string driver = to_lower_ascii(config.db_driver);
+  if (driver.empty() || driver == "auto") {
+    driver = infer_driver_from_uri(config.db_uri);
+  }
 
   std::unique_ptr<ISyncDatabase> db;
   if (driver == "sqlite" || driver == "sqlite3") {
-    db = std::make_unique<SqliteSyncDatabase>(config.db_uri);
+    db = std::make_unique<SqliteSyncDatabase>(strip_sqlite_scheme(config.db_uri));
   } else if (driver == "postgres" || driver == "postgresql") {
-    throw std::runtime_error(
-        "PostgreSQL backend is not enabled in this build (compile with ENABLE_POSTGRES=ON once "
-        "implemented)");
+    throw std::runtime_error("PostgreSQL backend is not implemented yet");
   } else if (driver == "mysql") {
-    throw std::runtime_error(
-        "MySQL backend is not enabled in this build (compile with ENABLE_MYSQL=ON once "
-        "implemented)");
+    throw std::runtime_error("MySQL backend is not implemented yet");
   } else if (driver == "mongodb" || driver == "mongo") {
-    throw std::runtime_error(
-        "MongoDB backend is not enabled in this build (compile with ENABLE_MONGODB=ON once "
-        "implemented)");
+    throw std::runtime_error("MongoDB backend is not implemented yet");
   } else {
-    throw std::runtime_error("Unsupported DB_DRIVER: '" + config.db_driver + "'");
+    throw std::runtime_error("Unsupported database driver: '" + config.db_driver + "'");
   }
 
   db->initialize();

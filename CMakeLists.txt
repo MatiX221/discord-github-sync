@@ -10,9 +10,6 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(ENABLE_LTO "Enable link-time optimization (LTO/IPO) for Release builds" ON)
-option(ENABLE_POSTGRES "Enable PostgreSQL database backend" OFF)
-option(ENABLE_MYSQL "Enable MySQL database backend" OFF)
-option(ENABLE_MONGODB "Enable MongoDB database backend" OFF)
 option(BUILD_TESTS "Build unit tests" OFF)
 
 find_package(Threads REQUIRED)
@@ -35,10 +32,12 @@ target_compile_options(sync_build_options INTERFACE
   $<$<AND:$<CONFIG:Debug>,$<CXX_COMPILER_ID:MSVC>>:/Od /Zi /RTC1>
   $<$<AND:$<CONFIG:Debug>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-O0 -g3 -fno-omit-frame-pointer>
 
-  # Prod (Release / RelWithDebInfo): O2 optimizations
-  $<$<AND:$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>,$<CXX_COMPILER_ID:MSVC>>:/O2 /Oi>
-  $<$<AND:$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-O2>
+  # Prod (Release / RelWithDebInfo): O2, dead-strippable sections, and ELF visibility/PLT optimizations
+  $<$<AND:$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>,$<CXX_COMPILER_ID:MSVC>>:/O2 /Oi /Gw>
+  $<$<AND:$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-O2 -ffunction-sections -fdata-sections>
   $<$<AND:$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>,$<CXX_COMPILER_ID:GNU>>:-ffat-lto-objects>
+  $<$<AND:$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>,$<PLATFORM_ID:Linux>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-fvisibility=hidden -fvisibility-inlines-hidden -fno-plt>
+  $<$<AND:$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>,$<PLATFORM_ID:Linux>,$<CXX_COMPILER_ID:GNU>>:-fno-semantic-interposition>
   $<$<AND:$<CONFIG:RelWithDebInfo>,$<CXX_COMPILER_ID:MSVC>>:/Zi>
   $<$<AND:$<CONFIG:RelWithDebInfo>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-g>
 )
@@ -48,6 +47,8 @@ target_compile_definitions(sync_build_options INTERFACE
   $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:SYNCBOT_BUILD_PROD=1>
 )
 target_link_options(sync_build_options INTERFACE
+  $<$<AND:$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>,$<CXX_COMPILER_ID:MSVC>>:/OPT:REF /OPT:ICF>
+  $<$<AND:$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-Wl,--gc-sections>
   $<$<AND:$<CONFIG:Release>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-s>
 )
 

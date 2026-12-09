@@ -12,7 +12,7 @@ struct AppConfig {
   std::string github_webhook_secret;
   uint16_t port = 8080;
   std::string webhook_host = "0.0.0.0";
-  std::string db_driver = "sqlite";
+  std::string db_driver = "auto";
   std::string db_uri = "/data/sync.db";
   std::string public_base_url;
 

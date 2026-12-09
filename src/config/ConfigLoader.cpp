@@ -29,7 +29,7 @@ AppConfig ConfigLoader::load() {
   cfg.github_webhook_secret = get_required_env<std::string>("GITHUB_WEBHOOK_SECRET");
   cfg.port = get_env_with_default<uint16_t>("PORT", 8080);
   cfg.webhook_host = get_env_with_default<std::string>("WEBHOOK_HOST", "0.0.0.0");
-  cfg.db_driver = get_env_with_default<std::string>("DB_DRIVER", "sqlite");
+  cfg.db_driver = get_env_with_default<std::string>("DB_DRIVER", "auto");
 
   if (auto db_uri = read_env_raw("DB_URI"); db_uri.has_value() && !db_uri->empty()) {
     cfg.db_uri = *db_uri;
