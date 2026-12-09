@@ -1,0 +1,115 @@
+#ifndef SYNCBOT_SYNC_SYNC_COORDINATOR_HPP
+#define SYNCBOT_SYNC_SYNC_COORDINATOR_HPP
+
+#include <dpp/dpp.h>
+
+#include <cstdint>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include "adapters/DiscordAdapter.hpp"
+#include "adapters/GitHubClient.hpp"
+#include "auth/HybridAuthProvider.hpp"
+#include "config/AppConfig.hpp"
+#include "models/OutboxJob.hpp"
+#include "models/SyncedTypes.hpp"
+#include "storage/ISyncDatabase.hpp"
+#include "sync/OutboxWorker.hpp"
+#include "sync/TagSyncMapper.hpp"
+
+namespace syncbot {
+
+class SyncCoordinator {
+public:
+  SyncCoordinator(const AppConfig& config,
+                  ISyncDatabase& db,
+                  HybridAuthProvider& auth_provider,
+                  GitHubClient& github_client,
+                  DiscordAdapter& discord_adapter,
+                  TagSyncMapper& tag_mapper,
+                  OutboxWorker& outbox_worker);
+
+  void wire_discord_events();
+  void handle_sync_event(SyncEvent event);
+  std::pair<bool, std::string> handle_oauth_callback(const std::string& code,
+                                                     const std::string& state);
+  JobExecutionResult execute_outbox_job(const OutboxJob& job);
+
+private:
+  struct PendingThreadCreate {
+    uint64_t guild_id = 0;
+    uint64_t forum_channel_id = 0;
+    std::string repo_full_name;
+    std::string title;
+    std::vector<uint64_t> applied_tags;
+  };
+
+  void on_ready(const dpp::ready_t& event);
+  void on_slash_command(const dpp::slashcommand_t& event);
+  void on_discord_thread_create(const DiscordThreadEvent& event);
+  void on_discord_thread_update(const DiscordThreadEvent& event);
+  void on_discord_message_create(const DiscordMessageEvent& event);
+  void on_discord_message_update(const DiscordMessageEvent& event);
+  void on_discord_message_delete(const DiscordMessageDeleteEvent& event);
+
+  void handle_bind_command(const dpp::slashcommand_t& event);
+  void handle_unbind_command(const dpp::slashcommand_t& event);
+  void handle_close_or_reopen_command(const dpp::slashcommand_t& event, bool closing);
+  void handle_status_command(const dpp::slashcommand_t& event);
+  void handle_import_command(const dpp::slashcommand_t& event);
+  void handle_help_command(const dpp::slashcommand_t& event);
+
+  void handle_issue_opened(const IssueOpenedEvent& ev);
+  void handle_issue_edited(const IssueEditedEvent& ev);
+  void handle_issue_state_changed(const IssueStateChangedEvent& ev);
+  void handle_issue_labels_changed(const IssueLabelsChangedEvent& ev);
+  void handle_comment_created(const CommentCreatedEvent& ev);
+  void handle_comment_edited(const CommentEditedEvent& ev);
+  void handle_comment_deleted(const CommentDeletedEvent& ev);
+  void handle_installation(const InstallationEvent& ev);
+
+  JobExecutionResult run_create_issue(const OutboxJob& job);
+  JobExecutionResult run_create_comment(const OutboxJob& job);
+  JobExecutionResult run_edit_issue_or_starter(const OutboxJob& job);
+  JobExecutionResult run_edit_comment(const OutboxJob& job);
+  JobExecutionResult run_delete_comment(const OutboxJob& job);
+  JobExecutionResult run_set_issue_state(const OutboxJob& job);
+  JobExecutionResult run_sync_labels(const OutboxJob& job);
+  JobExecutionResult run_create_thread(const OutboxJob& job);
+  JobExecutionResult run_post_discord_message(const OutboxJob& job);
+  JobExecutionResult run_edit_discord_message(const OutboxJob& job);
+  JobExecutionResult run_delete_discord_message(const OutboxJob& job);
+  JobExecutionResult run_update_discord_thread(const OutboxJob& job);
+
+  std::pair<std::optional<AuthMode>, std::optional<int64_t>> resolve_repo_auth(
+      uint64_t guild_id, const std::string& repo_full_name);
+
+  std::string format_thread_title(uint64_t guild_id,
+                                  const std::string& repo_full_name,
+                                  EntityType type,
+                                  int number,
+                                  const std::string& raw_title);
+
+  void enqueue_github_to_discord_issue(const IssueOpenedEvent& ev, const ChannelRoute& route);
+
+  const AppConfig& config_;
+  ISyncDatabase& db_;
+  HybridAuthProvider& auth_provider_;
+  GitHubClient& github_client_;
+  DiscordAdapter& discord_adapter_;
+  TagSyncMapper& tag_mapper_;
+  OutboxWorker& outbox_worker_;
+
+  std::mutex pending_mtx_;
+  std::unordered_map<uint64_t, PendingThreadCreate> pending_thread_creates_;
+  std::unordered_set<uint64_t> creating_threads_;
+};
+
+}  // namespace syncbot
+
+#endif  // SYNCBOT_SYNC_SYNC_COORDINATOR_HPP
