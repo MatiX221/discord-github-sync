@@ -2,9 +2,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
+#include "config/AppConfig.hpp"
+#include "storage/ISyncDatabase.hpp"
 #include "storage/SqliteSyncDatabase.hpp"
 
 namespace syncbot {

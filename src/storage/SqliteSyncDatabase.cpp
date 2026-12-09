@@ -1,9 +1,22 @@
 #include "storage/SqliteSyncDatabase.hpp"
 
+#include <sqlite3.h>
+
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
+#include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
+
+#include "models/ChannelRoute.hpp"
+#include "models/OutboxJob.hpp"
+#include "models/RepoBinding.hpp"
+#include "models/SyncedTypes.hpp"
 
 namespace syncbot {
 
