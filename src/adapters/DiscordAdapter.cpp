@@ -1,0 +1,757 @@
+#include "adapters/DiscordAdapter.hpp"
+
+#include <dpp/dpp.h>
+#include <dpp/nlohmann/json.hpp>
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cstdint>
+#include <future>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "models/SyncedTypes.hpp"
+#include "storage/ISyncDatabase.hpp"
+#include "sync/MarkdownTranslator.hpp"
+#include "sync/TagSyncMapper.hpp"
+
+namespace syncbot {
+
+namespace {
+
+using json = dpp::nlohmann::json;
+
+constexpr std::chrono::seconds kDiscordRestTimeout{25};
+constexpr const char* kSyncWebhookName = "GitHub Sync";
+
+bool is_image_attachment(const dpp::attachment& att) {
+  if (!att.content_type.empty() && att.content_type.rfind("image/", 0) == 0) {
+    return true;
+  }
+  std::string lower = att.filename;
+  std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+  return lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") ||
+         lower.ends_with(".gif") || lower.ends_with(".webp");
+}
+
+std::vector<DiscordAttachmentRef> convert_attachments(const std::vector<dpp::attachment>& atts) {
+  std::vector<DiscordAttachmentRef> out;
+  out.reserve(atts.size());
+  for (const auto& att : atts) {
+    out.push_back(DiscordAttachmentRef{att.filename, att.url, is_image_attachment(att)});
+  }
+  return out;
+}
+
+std::vector<uint64_t> convert_snowflakes(const std::vector<dpp::snowflake>& ids) {
+  std::vector<uint64_t> out;
+  out.reserve(ids.size());
+  for (const auto& id : ids) {
+    out.push_back(static_cast<uint64_t>(id));
+  }
+  return out;
+}
+
+std::string sanitize_webhook_username(std::string_view login) {
+  std::string name = login.empty() ? "GitHub" : std::string(login);
+  if (name.size() > 80) {
+    name.resize(80);
+  }
+  std::string lower = name;
+  std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+  // Discord forbids "clyde" and "discord" inside webhook usernames.
+  if (lower.find("discord") != std::string::npos || lower.find("clyde") != std::string::npos) {
+    name += " (GH)";
+  }
+  return name;
+}
+
+template <typename ResultT>
+void apply_http_error_metadata(ResultT& out, const dpp::confirmation_callback_t& cc) {
+  const auto status = cc.http_info.status;
+  out.error_message = cc.get_error().human_readable;
+  if (out.error_message.empty()) {
+    out.error_message = "Discord API HTTP " + std::to_string(status);
+  }
+  if (status == 429 || status >= 500 || status == 0) {
+    out.retryable = true;
+    if (cc.http_info.ratelimit_retry_after > 0) {
+      out.retry_after_seconds = static_cast<int64_t>(cc.http_info.ratelimit_retry_after);
+    } else if (cc.http_info.ratelimit_reset_after > 0) {
+      out.retry_after_seconds = static_cast<int64_t>(cc.http_info.ratelimit_reset_after);
+    }
+  }
+}
+
+}  // namespace
+
+DiscordAdapter::DiscordAdapter(dpp::cluster& cluster) : cluster_(cluster) {}
+
+void DiscordAdapter::attach_callbacks(DiscordEventCallbacks callbacks) {
+  callbacks_ = std::move(callbacks);
+
+  cluster_.on_ready([this](const dpp::ready_t& event) {
+    if (callbacks_.on_ready) {
+      callbacks_.on_ready(event);
+    }
+  });
+
+  cluster_.on_slashcommand([this](const dpp::slashcommand_t& event) {
+    if (callbacks_.on_slash_command) {
+      callbacks_.on_slash_command(event);
+    }
+  });
+
+  cluster_.on_thread_create([this](const dpp::thread_create_t& event) {
+    if (!callbacks_.on_thread_create) {
+      return;
+    }
+    DiscordThreadEvent ev;
+    ev.thread_id = static_cast<uint64_t>(event.created.id);
+    ev.guild_id = static_cast<uint64_t>(event.created.guild_id);
+    ev.forum_channel_id = static_cast<uint64_t>(event.created.parent_id);
+    ev.name = event.created.name;
+    ev.archived = event.created.metadata.archived;
+    ev.locked = event.created.metadata.locked;
+    ev.applied_tags = convert_snowflakes(event.created.applied_tags);
+    callbacks_.on_thread_create(ev);
+  });
+
+  cluster_.on_thread_update([this](const dpp::thread_update_t& event) {
+    if (!callbacks_.on_thread_update) {
+      return;
+    }
+    DiscordThreadEvent ev;
+    ev.thread_id = static_cast<uint64_t>(event.updated.id);
+    ev.guild_id = static_cast<uint64_t>(event.updated.guild_id);
+    ev.forum_channel_id = static_cast<uint64_t>(event.updated.parent_id);
+    ev.name = event.updated.name;
+    ev.archived = event.updated.metadata.archived;
+    ev.locked = event.updated.metadata.locked;
+    ev.applied_tags = convert_snowflakes(event.updated.applied_tags);
+    callbacks_.on_thread_update(ev);
+  });
+
+  cluster_.on_message_create([this](const dpp::message_create_t& event) {
+    if (!callbacks_.on_message_create) {
+      return;
+    }
+    DiscordMessageEvent ev;
+    ev.message_id = static_cast<uint64_t>(event.msg.id);
+    ev.channel_id = static_cast<uint64_t>(event.msg.channel_id);
+    ev.guild_id = static_cast<uint64_t>(event.msg.guild_id);
+    if (auto* ch = dpp::find_channel(event.msg.channel_id)) {
+      ev.parent_id = static_cast<uint64_t>(ch->parent_id);
+    }
+    ev.author_id = static_cast<uint64_t>(event.msg.author.id);
+    ev.author_username = event.msg.author.username;
+    ev.is_bot = event.msg.author.is_bot();
+    if (event.msg.webhook_id != 0) {
+      ev.webhook_id = static_cast<uint64_t>(event.msg.webhook_id);
+    }
+    ev.content = event.msg.content;
+    ev.attachments = convert_attachments(event.msg.attachments);
+    callbacks_.on_message_create(ev);
+  });
+
+  cluster_.on_message_update([this](const dpp::message_update_t& event) {
+    if (!callbacks_.on_message_update) {
+      return;
+    }
+    DiscordMessageEvent ev;
+    ev.message_id = static_cast<uint64_t>(event.msg.id);
+    ev.channel_id = static_cast<uint64_t>(event.msg.channel_id);
+    ev.guild_id = static_cast<uint64_t>(event.msg.guild_id);
+    if (auto* ch = dpp::find_channel(event.msg.channel_id)) {
+      ev.parent_id = static_cast<uint64_t>(ch->parent_id);
+    }
+    ev.author_id = static_cast<uint64_t>(event.msg.author.id);
+    ev.author_username = event.msg.author.username;
+    ev.is_bot = event.msg.author.is_bot();
+    if (event.msg.webhook_id != 0) {
+      ev.webhook_id = static_cast<uint64_t>(event.msg.webhook_id);
+    }
+    ev.content = event.msg.content;
+    ev.attachments = convert_attachments(event.msg.attachments);
+    callbacks_.on_message_update(ev);
+  });
+
+  cluster_.on_message_delete([this](const dpp::message_delete_t& event) {
+    if (!callbacks_.on_message_delete) {
+      return;
+    }
+    DiscordMessageDeleteEvent ev;
+    ev.message_id = static_cast<uint64_t>(event.id);
+    ev.channel_id = static_cast<uint64_t>(event.channel_id);
+    callbacks_.on_message_delete(ev);
+  });
+}
+
+void DiscordAdapter::register_global_commands(const std::vector<dpp::slashcommand>& commands) {
+  cluster_.global_bulk_command_create(commands);
+}
+
+DiscordThreadCreateResult DiscordAdapter::create_forum_thread(
+    uint64_t forum_channel_id,
+    const std::string& title,
+    const std::string& initial_body,
+    const std::vector<uint64_t>& applied_tags) {
+  auto promise = std::make_shared<std::promise<DiscordThreadCreateResult>>();
+  auto future = promise->get_future();
+
+  std::vector<dpp::snowflake> tag_snowflakes;
+  tag_snowflakes.reserve(applied_tags.size());
+  for (uint64_t tid : applied_tags) {
+    tag_snowflakes.emplace_back(tid);
+  }
+
+  dpp::message msg(initial_body.empty() ? "*No description provided.*" : initial_body);
+  msg.allowed_mentions.parse_users = false;
+  msg.allowed_mentions.parse_roles = false;
+  msg.allowed_mentions.parse_everyone = false;
+
+  cluster_.thread_create_in_forum(
+      title,
+      dpp::snowflake(forum_channel_id),
+      msg,
+      dpp::arc_1_week,
+      0,
+      tag_snowflakes,
+      [promise](const dpp::confirmation_callback_t& cc) {
+        DiscordThreadCreateResult res;
+        if (cc.is_error()) {
+          apply_http_error_metadata(res, cc);
+        } else {
+          res.ok = true;
+          const auto& created = std::get<dpp::thread>(cc.value);
+          res.thread_id = static_cast<uint64_t>(created.id);
+          res.starter_message_id = static_cast<uint64_t>(created.msg.id);
+        }
+        try {
+          promise->set_value(std::move(res));
+        } catch (const std::future_error&) {
+        }
+      });
+
+  if (future.wait_for(kDiscordRestTimeout) != std::future_status::ready) {
+    DiscordThreadCreateResult timeout_res;
+    timeout_res.retryable = true;
+    timeout_res.error_message = "Discord thread_create_in_forum timed out";
+    return timeout_res;
+  }
+  return future.get();
+}
+
+DiscordSimpleResult DiscordAdapter::edit_thread(
+    uint64_t thread_id,
+    uint64_t /*guild_id*/,
+    const std::optional<std::string>& name,
+    std::optional<bool> archived,
+    std::optional<bool> locked,
+    const std::optional<std::vector<uint64_t>>& applied_tags) {
+  json payload = json::object();
+  if (name.has_value()) {
+    payload["name"] = *name;
+  }
+  if (archived.has_value()) {
+    payload["archived"] = *archived;
+  }
+  if (locked.has_value()) {
+    payload["locked"] = *locked;
+  }
+  if (applied_tags.has_value()) {
+    json tags = json::array();
+    for (uint64_t tid : *applied_tags) {
+      tags.push_back(std::to_string(tid));
+    }
+    payload["applied_tags"] = std::move(tags);
+  }
+
+  auto promise = std::make_shared<std::promise<DiscordSimpleResult>>();
+  auto future = promise->get_future();
+
+  cluster_.post_rest(
+      API_PATH "/channels",
+      std::to_string(thread_id),
+      "",
+      dpp::m_patch,
+      payload.dump(),
+      [promise](json&, const dpp::http_request_completion_t& http) {
+        DiscordSimpleResult res;
+        if (http.status >= 200 && http.status < 300) {
+          res.ok = true;
+        } else {
+          res.error_message = "Discord PATCH thread HTTP " + std::to_string(http.status);
+          if (http.status == 429 || http.status >= 500 || http.status == 0) {
+            res.retryable = true;
+            if (http.ratelimit_retry_after > 0) {
+              res.retry_after_seconds = static_cast<int64_t>(http.ratelimit_retry_after);
+            }
+          }
+        }
+        try {
+          promise->set_value(std::move(res));
+        } catch (const std::future_error&) {
+        }
+      });
+
+  if (future.wait_for(kDiscordRestTimeout) != std::future_status::ready) {
+    DiscordSimpleResult timeout_res;
+    timeout_res.retryable = true;
+    timeout_res.error_message = "Discord edit_thread timed out";
+    return timeout_res;
+  }
+  return future.get();
+}
+
+DiscordMessageResult DiscordAdapter::post_message(uint64_t thread_id, const std::string& content) {
+  auto promise = std::make_shared<std::promise<DiscordMessageResult>>();
+  auto future = promise->get_future();
+
+  dpp::message msg(dpp::snowflake(thread_id), content);
+  msg.allowed_mentions.parse_users = false;
+  msg.allowed_mentions.parse_roles = false;
+  msg.allowed_mentions.parse_everyone = false;
+
+  cluster_.message_create(msg, [promise](const dpp::confirmation_callback_t& cc) {
+    DiscordMessageResult res;
+    if (cc.is_error()) {
+      apply_http_error_metadata(res, cc);
+    } else {
+      res.ok = true;
+      const auto& created = std::get<dpp::message>(cc.value);
+      res.message_id = static_cast<uint64_t>(created.id);
+    }
+    try {
+      promise->set_value(std::move(res));
+    } catch (const std::future_error&) {
+    }
+  });
+
+  if (future.wait_for(kDiscordRestTimeout) != std::future_status::ready) {
+    DiscordMessageResult timeout_res;
+    timeout_res.retryable = true;
+    timeout_res.error_message = "Discord post_message timed out";
+    return timeout_res;
+  }
+  return future.get();
+}
+
+DiscordSimpleResult DiscordAdapter::edit_message(uint64_t thread_id,
+                                                 uint64_t message_id,
+                                                 const std::string& content) {
+  auto promise = std::make_shared<std::promise<DiscordSimpleResult>>();
+  auto future = promise->get_future();
+
+  dpp::message msg(dpp::snowflake(thread_id), content);
+  msg.id = dpp::snowflake(message_id);
+  msg.allowed_mentions.parse_users = false;
+  msg.allowed_mentions.parse_roles = false;
+  msg.allowed_mentions.parse_everyone = false;
+
+  cluster_.message_edit(msg, [promise](const dpp::confirmation_callback_t& cc) {
+    DiscordSimpleResult res;
+    if (cc.is_error()) {
+      apply_http_error_metadata(res, cc);
+    } else {
+      res.ok = true;
+    }
+    try {
+      promise->set_value(std::move(res));
+    } catch (const std::future_error&) {
+    }
+  });
+
+  if (future.wait_for(kDiscordRestTimeout) != std::future_status::ready) {
+    DiscordSimpleResult timeout_res;
+    timeout_res.retryable = true;
+    timeout_res.error_message = "Discord edit_message timed out";
+    return timeout_res;
+  }
+  return future.get();
+}
+
+DiscordSimpleResult DiscordAdapter::delete_message(uint64_t thread_id, uint64_t message_id) {
+  auto promise = std::make_shared<std::promise<DiscordSimpleResult>>();
+  auto future = promise->get_future();
+
+  cluster_.message_delete(
+      dpp::snowflake(message_id),
+      dpp::snowflake(thread_id),
+      [promise](const dpp::confirmation_callback_t& cc) {
+        DiscordSimpleResult res;
+        if (cc.is_error()) {
+          if (cc.http_info.status == 404) {
+            res.ok = true;  // Already deleted on Discord
+          } else {
+            apply_http_error_metadata(res, cc);
+          }
+        } else {
+          res.ok = true;
+        }
+        try {
+          promise->set_value(std::move(res));
+        } catch (const std::future_error&) {
+        }
+      });
+
+  if (future.wait_for(kDiscordRestTimeout) != std::future_status::ready) {
+    DiscordSimpleResult timeout_res;
+    timeout_res.retryable = true;
+    timeout_res.error_message = "Discord delete_message timed out";
+    return timeout_res;
+  }
+  return future.get();
+}
+
+std::optional<ForumWebhook> DiscordAdapter::get_or_create_forum_webhook(uint64_t forum_channel_id,
+                                                                        ISyncDatabase& db) {
+  if (auto cached = db.find_forum_webhook(forum_channel_id)) {
+    return cached;
+  }
+
+  auto list_promise = std::make_shared<std::promise<std::optional<ForumWebhook>>>();
+  auto list_future = list_promise->get_future();
+
+  cluster_.get_channel_webhooks(
+      dpp::snowflake(forum_channel_id),
+      [list_promise, forum_channel_id](const dpp::confirmation_callback_t& cc) {
+        std::optional<ForumWebhook> found;
+        if (!cc.is_error()) {
+          const auto& webhooks = std::get<dpp::webhook_map>(cc.value);
+          for (const auto& [id, wh] : webhooks) {
+            if (wh.name == kSyncWebhookName && !wh.token.empty()) {
+              found = ForumWebhook{forum_channel_id, static_cast<uint64_t>(id), wh.token};
+              break;
+            }
+          }
+        }
+        try {
+          list_promise->set_value(std::move(found));
+        } catch (const std::future_error&) {
+        }
+      });
+
+  if (list_future.wait_for(kDiscordRestTimeout) == std::future_status::ready) {
+    if (auto existing = list_future.get(); existing.has_value()) {
+      db.insert(*existing);
+      return existing;
+    }
+  }
+
+  auto create_promise = std::make_shared<std::promise<std::optional<ForumWebhook>>>();
+  auto create_future = create_promise->get_future();
+
+  dpp::webhook new_wh;
+  new_wh.channel_id = dpp::snowflake(forum_channel_id);
+  new_wh.name = kSyncWebhookName;
+
+  cluster_.create_webhook(
+      new_wh,
+      [create_promise, forum_channel_id](const dpp::confirmation_callback_t& cc) {
+        std::optional<ForumWebhook> created;
+        if (!cc.is_error()) {
+          const auto& wh = std::get<dpp::webhook>(cc.value);
+          if (wh.id != 0 && !wh.token.empty()) {
+            created = ForumWebhook{forum_channel_id, static_cast<uint64_t>(wh.id), wh.token};
+          }
+        }
+        try {
+          create_promise->set_value(std::move(created));
+        } catch (const std::future_error&) {
+        }
+      });
+
+  if (create_future.wait_for(kDiscordRestTimeout) != std::future_status::ready) {
+    return std::nullopt;
+  }
+  auto created = create_future.get();
+  if (created.has_value()) {
+    db.insert(*created);
+  }
+  return created;
+}
+
+DiscordMessageResult DiscordAdapter::execute_webhook_in_thread(const ForumWebhook& webhook,
+                                                               uint64_t thread_id,
+                                                               const std::string& content,
+                                                               const std::string& username,
+                                                               const std::string& avatar_url) {
+  json payload = {
+      {"content", content},
+      {"username", sanitize_webhook_username(username)},
+      {"allowed_mentions", {{"parse", json::array()}}},
+  };
+  if (!avatar_url.empty()) {
+    payload["avatar_url"] = avatar_url;
+  }
+
+  const std::string url = "https://discord.com/api/v10/webhooks/" +
+                          std::to_string(webhook.webhook_id) + "/" + webhook.webhook_token +
+                          "?wait=true&thread_id=" + std::to_string(thread_id);
+
+  auto promise = std::make_shared<std::promise<DiscordMessageResult>>();
+  auto future = promise->get_future();
+
+  cluster_.request(
+      url,
+      dpp::m_post,
+      [promise](const dpp::http_request_completion_t& http) {
+        DiscordMessageResult res;
+        if (http.status >= 200 && http.status < 300) {
+          res.ok = true;
+          auto parsed = json::parse(http.body, nullptr, false);
+          if (!parsed.is_discarded() && parsed.contains("id") && parsed["id"].is_string()) {
+            try {
+              res.message_id = std::stoull(parsed["id"].get<std::string>());
+            } catch (...) {
+            }
+          }
+        } else {
+          res.webhook_missing = (http.status == 404 || http.status == 401);
+          res.error_message = "Discord webhook execute HTTP " + std::to_string(http.status);
+          if (http.status == 429 || http.status >= 500 || http.status == 0) {
+            res.retryable = true;
+            if (http.ratelimit_retry_after > 0) {
+              res.retry_after_seconds = static_cast<int64_t>(http.ratelimit_retry_after);
+            }
+          }
+        }
+        try {
+          promise->set_value(std::move(res));
+        } catch (const std::future_error&) {
+        }
+      },
+      payload.dump(),
+      "application/json");
+
+  if (future.wait_for(kDiscordRestTimeout) != std::future_status::ready) {
+    DiscordMessageResult timeout_res;
+    timeout_res.retryable = true;
+    timeout_res.error_message = "Discord webhook execute timed out";
+    return timeout_res;
+  }
+  return future.get();
+}
+
+DiscordSimpleResult DiscordAdapter::edit_webhook_message_in_thread(const ForumWebhook& webhook,
+                                                                   uint64_t thread_id,
+                                                                   uint64_t message_id,
+                                                                   const std::string& content) {
+  json payload = {
+      {"content", content},
+      {"allowed_mentions", {{"parse", json::array()}}},
+  };
+  const std::string url = "https://discord.com/api/v10/webhooks/" +
+                          std::to_string(webhook.webhook_id) + "/" + webhook.webhook_token +
+                          "/messages/" + std::to_string(message_id) +
+                          "?thread_id=" + std::to_string(thread_id);
+
+  auto promise = std::make_shared<std::promise<DiscordSimpleResult>>();
+  auto future = promise->get_future();
+
+  cluster_.request(
+      url,
+      dpp::m_patch,
+      [promise](const dpp::http_request_completion_t& http) {
+        DiscordSimpleResult res;
+        if (http.status >= 200 && http.status < 300) {
+          res.ok = true;
+        } else {
+          res.webhook_missing = (http.status == 404 || http.status == 401);
+          res.error_message = "Discord webhook edit HTTP " + std::to_string(http.status);
+          if (http.status == 429 || http.status >= 500 || http.status == 0) {
+            res.retryable = true;
+            if (http.ratelimit_retry_after > 0) {
+              res.retry_after_seconds = static_cast<int64_t>(http.ratelimit_retry_after);
+            }
+          }
+        }
+        try {
+          promise->set_value(std::move(res));
+        } catch (const std::future_error&) {
+        }
+      },
+      payload.dump(),
+      "application/json");
+
+  if (future.wait_for(kDiscordRestTimeout) != std::future_status::ready) {
+    DiscordSimpleResult timeout_res;
+    timeout_res.retryable = true;
+    timeout_res.error_message = "Discord webhook edit timed out";
+    return timeout_res;
+  }
+  return future.get();
+}
+
+DiscordSimpleResult DiscordAdapter::delete_webhook_message_in_thread(const ForumWebhook& webhook,
+                                                                     uint64_t thread_id,
+                                                                     uint64_t message_id) {
+  const std::string url = "https://discord.com/api/v10/webhooks/" +
+                          std::to_string(webhook.webhook_id) + "/" + webhook.webhook_token +
+                          "/messages/" + std::to_string(message_id) +
+                          "?thread_id=" + std::to_string(thread_id);
+
+  auto promise = std::make_shared<std::promise<DiscordSimpleResult>>();
+  auto future = promise->get_future();
+
+  cluster_.request(
+      url,
+      dpp::m_delete,
+      [promise](const dpp::http_request_completion_t& http) {
+        DiscordSimpleResult res;
+        if ((http.status >= 200 && http.status < 300) || http.status == 404) {
+          res.ok = true;
+        } else {
+          res.error_message = "Discord webhook delete HTTP " + std::to_string(http.status);
+          if (http.status == 429 || http.status >= 500 || http.status == 0) {
+            res.retryable = true;
+            if (http.ratelimit_retry_after > 0) {
+              res.retry_after_seconds = static_cast<int64_t>(http.ratelimit_retry_after);
+            }
+          }
+        }
+        try {
+          promise->set_value(std::move(res));
+        } catch (const std::future_error&) {
+        }
+      },
+      "",
+      "application/json");
+
+  if (future.wait_for(kDiscordRestTimeout) != std::future_status::ready) {
+    DiscordSimpleResult timeout_res;
+    timeout_res.retryable = true;
+    timeout_res.error_message = "Discord webhook delete timed out";
+    return timeout_res;
+  }
+  return future.get();
+}
+
+std::vector<ForumTagInfo> DiscordAdapter::get_forum_tags(uint64_t forum_channel_id) {
+  if (auto* cached = dpp::find_channel(dpp::snowflake(forum_channel_id))) {
+    std::vector<ForumTagInfo> tags;
+    tags.reserve(cached->available_tags.size());
+    for (const auto& t : cached->available_tags) {
+      tags.push_back(ForumTagInfo{static_cast<uint64_t>(t.id), t.name});
+    }
+    return tags;
+  }
+
+  auto promise = std::make_shared<std::promise<std::vector<ForumTagInfo>>>();
+  auto future = promise->get_future();
+
+  cluster_.channel_get(dpp::snowflake(forum_channel_id),
+                       [promise](const dpp::confirmation_callback_t& cc) {
+                         std::vector<ForumTagInfo> tags;
+                         if (!cc.is_error()) {
+                           const auto& ch = std::get<dpp::channel>(cc.value);
+                           tags.reserve(ch.available_tags.size());
+                           for (const auto& t : ch.available_tags) {
+                             tags.push_back(ForumTagInfo{static_cast<uint64_t>(t.id), t.name});
+                           }
+                         }
+                         try {
+                           promise->set_value(std::move(tags));
+                         } catch (const std::future_error&) {
+                         }
+                       });
+
+  if (future.wait_for(kDiscordRestTimeout) != std::future_status::ready) {
+    return {};
+  }
+  return future.get();
+}
+
+std::optional<uint64_t> DiscordAdapter::create_forum_tag(uint64_t forum_channel_id,
+                                                         const std::string& name) {
+  auto get_promise = std::make_shared<std::promise<std::optional<dpp::channel>>>();
+  auto get_future = get_promise->get_future();
+
+  cluster_.channel_get(dpp::snowflake(forum_channel_id),
+                       [get_promise](const dpp::confirmation_callback_t& cc) {
+                         std::optional<dpp::channel> ch;
+                         if (!cc.is_error()) {
+                           ch = std::get<dpp::channel>(cc.value);
+                         }
+                         try {
+                           get_promise->set_value(std::move(ch));
+                         } catch (const std::future_error&) {
+                         }
+                       });
+
+  if (get_future.wait_for(kDiscordRestTimeout) != std::future_status::ready) {
+    return std::nullopt;
+  }
+  auto ch_opt = get_future.get();
+  if (!ch_opt.has_value()) {
+    return std::nullopt;
+  }
+
+  dpp::channel updated = *ch_opt;
+  if (updated.available_tags.size() >= TagSyncMapper::kMaxForumTags) {
+    return std::nullopt;
+  }
+
+  dpp::forum_tag new_tag;
+  new_tag.name = name;
+  updated.available_tags.push_back(new_tag);
+
+  auto edit_promise = std::make_shared<std::promise<std::optional<uint64_t>>>();
+  auto edit_future = edit_promise->get_future();
+
+  cluster_.channel_edit(updated, [edit_promise, name](const dpp::confirmation_callback_t& cc) {
+    std::optional<uint64_t> created_id;
+    if (!cc.is_error()) {
+      const auto& res_ch = std::get<dpp::channel>(cc.value);
+      for (const auto& t : res_ch.available_tags) {
+        if (t.name == name) {
+          created_id = static_cast<uint64_t>(t.id);
+          break;
+        }
+      }
+    }
+    try {
+      edit_promise->set_value(created_id);
+    } catch (const std::future_error&) {
+    }
+  });
+
+  if (edit_future.wait_for(kDiscordRestTimeout) != std::future_status::ready) {
+    return std::nullopt;
+  }
+  return edit_future.get();
+}
+
+std::optional<std::string> DiscordAdapter::resolve_username(uint64_t user_id) const {
+  if (auto* user = dpp::find_user(dpp::snowflake(user_id))) {
+    return user->username;
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> DiscordAdapter::resolve_channel_name(uint64_t channel_id) const {
+  if (auto* ch = dpp::find_channel(dpp::snowflake(channel_id))) {
+    return ch->name;
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> DiscordAdapter::resolve_role_name(uint64_t role_id) const {
+  if (auto* role = dpp::find_role(dpp::snowflake(role_id))) {
+    return role->name;
+  }
+  return std::nullopt;
+}
+
+}  // namespace syncbot

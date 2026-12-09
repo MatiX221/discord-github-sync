@@ -1,0 +1,463 @@
+#include "adapters/GitHubClient.hpp"
+
+#include <dpp/dpp.h>
+#include <dpp/nlohmann/json.hpp>
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cstdint>
+#include <future>
+#include <map>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "auth/IGitHubAuthProvider.hpp"
+#include "models/ChannelRoute.hpp"
+#include "models/RepoBinding.hpp"
+#include "models/SyncedTypes.hpp"
+
+namespace syncbot {
+
+namespace {
+
+using json = dpp::nlohmann::json;
+
+constexpr std::chrono::seconds kHttpTimeout{25};
+constexpr const char* kGitHubApiVersion = "2022-11-28";
+constexpr const char* kUserAgent = "discord-github-sync/0.1";
+
+int64_t current_epoch_seconds() {
+  return std::chrono::duration_cast<std::chrono::seconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+std::string to_lower_ascii(std::string_view sv) {
+  std::string out(sv);
+  for (char& c : out) {
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  }
+  return out;
+}
+
+std::optional<int64_t> parse_int64_str(const std::string& s) {
+  if (s.empty()) {
+    return std::nullopt;
+  }
+  try {
+    std::size_t idx = 0;
+    int64_t val = std::stoll(s, &idx);
+    if (idx != s.size()) {
+      return std::nullopt;
+    }
+    return val;
+  } catch (...) {
+    return std::nullopt;
+  }
+}
+
+std::optional<int64_t> extract_retry_after(const dpp::http_request_completion_t& res) {
+  std::optional<int64_t> rate_remaining;
+  std::optional<int64_t> rate_reset;
+  for (const auto& [k, v] : res.headers) {
+    const std::string key = to_lower_ascii(k);
+    if (key == "retry-after") {
+      if (auto sec = parse_int64_str(v); sec.has_value() && *sec > 0) {
+        return sec;
+      }
+    } else if (key == "x-ratelimit-remaining") {
+      rate_remaining = parse_int64_str(v);
+    } else if (key == "x-ratelimit-reset") {
+      rate_reset = parse_int64_str(v);
+    }
+  }
+
+  if (rate_remaining.has_value() && *rate_remaining == 0 && rate_reset.has_value()) {
+    const int64_t delta = *rate_reset - current_epoch_seconds();
+    if (delta > 0) {
+      return delta + 1;
+    }
+  }
+  return std::nullopt;
+}
+
+bool is_valid_repo_name(std::string_view repo) {
+  const auto slash = repo.find('/');
+  if (slash == std::string_view::npos || slash == 0 || slash + 1 >= repo.size()) {
+    return false;
+  }
+  if (repo.find('/', slash + 1) != std::string_view::npos) {
+    return false;
+  }
+  for (char c : repo) {
+    if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_' || c == '.' ||
+          c == '/')) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::string url_encode(std::string_view value) {
+  static constexpr char kHex[] = "0123456789ABCDEF";
+  std::string out;
+  out.reserve(value.size());
+  for (unsigned char c : value) {
+    if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+      out.push_back(static_cast<char>(c));
+    } else {
+      out.push_back('%');
+      out.push_back(kHex[(c >> 4) & 0x0F]);
+      out.push_back(kHex[c & 0x0F]);
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
+GitHubClient::GitHubClient(dpp::cluster& cluster, IGitHubAuthProvider& auth_provider)
+    : cluster_(cluster), auth_provider_(auth_provider) {}
+
+GitHubHttpResult GitHubClient::request_raw(
+    const std::string& url,
+    dpp::http_method method,
+    const std::string& body,
+    const std::multimap<std::string, std::string>& headers) {
+  auto promise = std::make_shared<std::promise<GitHubHttpResult>>();
+  auto future = promise->get_future();
+
+  cluster_.request(
+      url,
+      method,
+      [promise](const dpp::http_request_completion_t& res) {
+        GitHubHttpResult out;
+        out.status = static_cast<int>(res.status);
+        out.body = res.body;
+        out.retry_after_seconds = extract_retry_after(res);
+        if (res.error != dpp::h_success && out.status == 0) {
+          out.error_message = "HTTP transport error";
+        } else if (out.status >= 400) {
+          out.error_message = "HTTP " + std::to_string(out.status);
+        }
+        try {
+          promise->set_value(std::move(out));
+        } catch (const std::future_error&) {
+        }
+      },
+      body,
+      "application/json",
+      headers);
+
+  if (future.wait_for(kHttpTimeout) != std::future_status::ready) {
+    GitHubHttpResult timeout_res;
+    timeout_res.status = 0;
+    timeout_res.error_message = "GitHub HTTP request timed out";
+    return timeout_res;
+  }
+  return future.get();
+}
+
+GitHubHttpResult GitHubClient::request_authed(const std::string& repo_full_name,
+                                              const std::string& path,
+                                              dpp::http_method method,
+                                              const std::string& body,
+                                              std::optional<AuthMode> mode,
+                                              std::optional<int64_t> installation_id) {
+  if (!is_valid_repo_name(repo_full_name)) {
+    GitHubHttpResult invalid;
+    invalid.status = 400;
+    invalid.error_message = "Invalid repository name: " + repo_full_name;
+    return invalid;
+  }
+
+  AuthHeaderResult auth = auth_provider_.get_auth_header(repo_full_name, mode, installation_id);
+  std::multimap<std::string, std::string> headers = {
+      {"Authorization", auth.authorization_header},
+      {"Accept", "application/vnd.github+json"},
+      {"X-GitHub-Api-Version", kGitHubApiVersion},
+      {"User-Agent", kUserAgent},
+  };
+
+  return request_raw("https://api.github.com" + path, method, body, headers);
+}
+
+std::pair<int, std::string> GitHubClient::exchange_installation_token(
+    const std::string& url,
+    const std::string& bearer_jwt,
+    const std::string& body) {
+  std::multimap<std::string, std::string> headers = {
+      {"Authorization", "Bearer " + bearer_jwt},
+      {"Accept", "application/vnd.github+json"},
+      {"X-GitHub-Api-Version", kGitHubApiVersion},
+      {"User-Agent", kUserAgent},
+  };
+  GitHubHttpResult res = request_raw(url, dpp::m_post, body, headers);
+  return {res.status, res.body};
+}
+
+GitHubRepoCheck GitHubClient::verify_repo(const std::string& repo_full_name,
+                                          std::optional<AuthMode> preferred_mode,
+                                          std::optional<int64_t> installation_id) {
+  GitHubRepoCheck check;
+  try {
+    GitHubHttpResult res = request_authed(
+        repo_full_name, "/repos/" + repo_full_name, dpp::m_get, "", preferred_mode,
+        installation_id);
+    check.http_status = res.status;
+    if (!res.is_success()) {
+      check.error_message =
+          res.error_message.empty() ? "Failed to verify repository" : res.error_message;
+      return check;
+    }
+
+    auto parsed = json::parse(res.body, nullptr, false);
+    check.ok = true;
+    if (!parsed.is_discarded() && parsed.contains("permissions") &&
+        parsed["permissions"].is_object()) {
+      const auto& perms = parsed["permissions"];
+      check.has_write_access =
+          perms.value("admin", false) || perms.value("maintain", false) ||
+          perms.value("push", false);
+    } else {
+      // GitHub App installation tokens may omit the "permissions" object on /repos/{owner}/{repo}
+      check.has_write_access = true;
+    }
+    return check;
+  } catch (const std::exception& ex) {
+    check.error_message = ex.what();
+    return check;
+  }
+}
+
+GitHubIssueCreateResult GitHubClient::create_issue(const std::string& repo_full_name,
+                                                   const std::string& title,
+                                                   const std::string& body,
+                                                   const std::vector<std::string>& labels,
+                                                   std::optional<AuthMode> mode,
+                                                   std::optional<int64_t> installation_id) {
+  json payload = {
+      {"title", title},
+      {"body", body},
+  };
+  if (!labels.empty()) {
+    payload["labels"] = labels;
+  }
+
+  GitHubIssueCreateResult out;
+  out.http = request_authed(repo_full_name, "/repos/" + repo_full_name + "/issues", dpp::m_post,
+                            payload.dump(), mode, installation_id);
+  if (out.http.is_success()) {
+    auto parsed = json::parse(out.http.body, nullptr, false);
+    if (!parsed.is_discarded()) {
+      out.issue_number = parsed.value("number", 0);
+      out.html_url = parsed.value("html_url", "");
+    }
+  }
+  return out;
+}
+
+GitHubHttpResult GitHubClient::edit_issue(const std::string& repo_full_name,
+                                          int number,
+                                          const std::optional<std::string>& title,
+                                          const std::optional<std::string>& body,
+                                          std::optional<AuthMode> mode,
+                                          std::optional<int64_t> installation_id) {
+  json payload = json::object();
+  if (title.has_value()) {
+    payload["title"] = *title;
+  }
+  if (body.has_value()) {
+    payload["body"] = *body;
+  }
+  return request_authed(repo_full_name,
+                        "/repos/" + repo_full_name + "/issues/" + std::to_string(number),
+                        dpp::m_patch, payload.dump(), mode, installation_id);
+}
+
+GitHubHttpResult GitHubClient::set_issue_state(const std::string& repo_full_name,
+                                               int number,
+                                               IssueState state,
+                                               const std::optional<std::string>& state_reason,
+                                               std::optional<AuthMode> mode,
+                                               std::optional<int64_t> installation_id) {
+  json payload = {
+      {"state", issue_state_to_string(state)},
+  };
+  if (state == IssueState::Closed && state_reason.has_value() && !state_reason->empty()) {
+    payload["state_reason"] = *state_reason;
+  } else if (state == IssueState::Open) {
+    payload["state_reason"] = "reopened";
+  }
+
+  return request_authed(repo_full_name,
+                        "/repos/" + repo_full_name + "/issues/" + std::to_string(number),
+                        dpp::m_patch, payload.dump(), mode, installation_id);
+}
+
+GitHubHttpResult GitHubClient::set_issue_labels(const std::string& repo_full_name,
+                                                int number,
+                                                const std::vector<std::string>& labels,
+                                                std::optional<AuthMode> mode,
+                                                std::optional<int64_t> installation_id) {
+  json payload = {{"labels", labels}};
+  return request_authed(repo_full_name,
+                        "/repos/" + repo_full_name + "/issues/" + std::to_string(number) + "/labels",
+                        dpp::m_put, payload.dump(), mode, installation_id);
+}
+
+GitHubCommentCreateResult GitHubClient::create_comment(const std::string& repo_full_name,
+                                                       int number,
+                                                       const std::string& body,
+                                                       std::optional<AuthMode> mode,
+                                                       std::optional<int64_t> installation_id) {
+  json payload = {{"body", body}};
+  GitHubCommentCreateResult out;
+  out.http = request_authed(
+      repo_full_name,
+      "/repos/" + repo_full_name + "/issues/" + std::to_string(number) + "/comments",
+      dpp::m_post, payload.dump(), mode, installation_id);
+  if (out.http.is_success()) {
+    auto parsed = json::parse(out.http.body, nullptr, false);
+    if (!parsed.is_discarded()) {
+      out.comment_id = parsed.value<int64_t>("id", 0);
+      out.html_url = parsed.value("html_url", "");
+    }
+  }
+  return out;
+}
+
+GitHubHttpResult GitHubClient::edit_comment(const std::string& repo_full_name,
+                                            int64_t comment_id,
+                                            const std::string& body,
+                                            std::optional<AuthMode> mode,
+                                            std::optional<int64_t> installation_id) {
+  json payload = {{"body", body}};
+  return request_authed(
+      repo_full_name,
+      "/repos/" + repo_full_name + "/issues/comments/" + std::to_string(comment_id),
+      dpp::m_patch, payload.dump(), mode, installation_id);
+}
+
+GitHubHttpResult GitHubClient::delete_comment(const std::string& repo_full_name,
+                                              int64_t comment_id,
+                                              std::optional<AuthMode> mode,
+                                              std::optional<int64_t> installation_id) {
+  return request_authed(
+      repo_full_name,
+      "/repos/" + repo_full_name + "/issues/comments/" + std::to_string(comment_id),
+      dpp::m_delete, "", mode, installation_id);
+}
+
+std::vector<GitHubIssueSummary> GitHubClient::list_issues(const std::string& repo_full_name,
+                                                          const std::string& state,
+                                                          int limit,
+                                                          std::optional<AuthMode> mode,
+                                                          std::optional<int64_t> installation_id) {
+  const int per_page = std::clamp(limit, 1, 100);
+  const std::string path = "/repos/" + repo_full_name + "/issues?state=" + url_encode(state) +
+                           "&sort=created&direction=asc&per_page=" + std::to_string(per_page);
+  GitHubHttpResult res = request_authed(repo_full_name, path, dpp::m_get, "", mode, installation_id);
+  if (!res.is_success()) {
+    throw std::runtime_error("GitHub list_issues failed (HTTP " + std::to_string(res.status) +
+                             "): " + res.body);
+  }
+
+  auto parsed = json::parse(res.body, nullptr, false);
+  if (parsed.is_discarded() || !parsed.is_array()) {
+    throw std::runtime_error("GitHub list_issues returned invalid JSON");
+  }
+
+  std::vector<GitHubIssueSummary> items;
+  items.reserve(parsed.size());
+  for (const auto& item : parsed) {
+    GitHubIssueSummary s;
+    s.number = item.value("number", 0);
+    s.entity_type =
+        item.contains("pull_request") ? EntityType::PullRequest : EntityType::Issue;
+    const std::string st = item.value("state", "open");
+    s.state = (st == "closed") ? IssueState::Closed : IssueState::Open;
+    s.title = item.value("title", "");
+    if (item.contains("body") && item["body"].is_string()) {
+      s.body = item["body"].get<std::string>();
+    }
+    if (item.contains("user") && item["user"].is_object()) {
+      s.author = item["user"].value("login", "unknown");
+      s.author_avatar_url = item["user"].value("avatar_url", "");
+    }
+    s.html_url = item.value("html_url", "");
+    if (item.contains("labels") && item["labels"].is_array()) {
+      for (const auto& lbl : item["labels"]) {
+        if (lbl.is_object() && lbl.contains("name") && lbl["name"].is_string()) {
+          s.labels.push_back(lbl["name"].get<std::string>());
+        }
+      }
+    }
+    items.push_back(std::move(s));
+  }
+  return items;
+}
+
+std::optional<std::string> GitHubClient::exchange_oauth_code(const std::string& client_id,
+                                                               const std::string& client_secret,
+                                                               const std::string& code,
+                                                               const std::string& redirect_uri) {
+  json payload = {
+      {"client_id", client_id},
+      {"client_secret", client_secret},
+      {"code", code},
+      {"redirect_uri", redirect_uri},
+  };
+  std::multimap<std::string, std::string> headers = {
+      {"Accept", "application/json"},
+      {"User-Agent", kUserAgent},
+  };
+
+  GitHubHttpResult res =
+      request_raw("https://github.com/login/oauth/access_token", dpp::m_post, payload.dump(), headers);
+  if (!res.is_success()) {
+    return std::nullopt;
+  }
+  auto parsed = json::parse(res.body, nullptr, false);
+  if (parsed.is_discarded() || !parsed.contains("access_token") ||
+      !parsed["access_token"].is_string()) {
+    return std::nullopt;
+  }
+  return parsed["access_token"].get<std::string>();
+}
+
+bool GitHubClient::user_has_repo_write_access(const std::string& user_access_token,
+                                               const std::string& repo_full_name) {
+  if (!is_valid_repo_name(repo_full_name) || user_access_token.empty()) {
+    return false;
+  }
+  std::multimap<std::string, std::string> headers = {
+      {"Authorization", "Bearer " + user_access_token},
+      {"Accept", "application/vnd.github+json"},
+      {"X-GitHub-Api-Version", kGitHubApiVersion},
+      {"User-Agent", kUserAgent},
+  };
+
+  GitHubHttpResult res =
+      request_raw("https://api.github.com/repos/" + repo_full_name, dpp::m_get, "", headers);
+  if (!res.is_success()) {
+    return false;
+  }
+
+  auto parsed = json::parse(res.body, nullptr, false);
+  if (parsed.is_discarded() || !parsed.contains("permissions") ||
+      !parsed["permissions"].is_object()) {
+    return false;
+  }
+  const auto& perms = parsed["permissions"];
+  return perms.value("admin", false) || perms.value("maintain", false) ||
+         perms.value("push", false);
+}
+
+}  // namespace syncbot

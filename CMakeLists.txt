@@ -126,12 +126,37 @@ if(SYNC_LIB_SOURCES)
       FetchContent_MakeAvailable(dpp)
     endif()
 
+    find_package(httplib CONFIG QUIET)
+    if(NOT httplib_FOUND)
+      include(FetchContent)
+      set(HTTPLIB_COMPILE OFF CACHE BOOL "" FORCE)
+      set(HTTPLIB_REQUIRE_OPENSSL OFF CACHE BOOL "" FORCE)
+      set(HTTPLIB_USE_OPENSSL_IF_AVAILABLE OFF CACHE BOOL "" FORCE)
+      FetchContent_Declare(
+        httplib
+        GIT_REPOSITORY https://github.com/yhirose/cpp-httplib.git
+        GIT_TAG v0.26.0
+        GIT_SHALLOW TRUE
+      )
+      FetchContent_MakeAvailable(httplib)
+    endif()
+
     if(TARGET dpp)
       target_link_libraries(sync_bot_lib PUBLIC dpp)
     elseif(TARGET dpp::dpp)
       target_link_libraries(sync_bot_lib PUBLIC dpp::dpp)
     elseif(TARGET dppstatic)
       target_link_libraries(sync_bot_lib PUBLIC dppstatic)
+    endif()
+
+    if(TARGET httplib::httplib)
+      target_link_libraries(sync_bot_lib PUBLIC httplib::httplib)
+    elseif(TARGET httplib)
+      target_link_libraries(sync_bot_lib PUBLIC httplib)
+    endif()
+
+    if(WIN32)
+      target_link_libraries(sync_bot_lib PUBLIC ws2_32 crypt32)
     endif()
   endif()
 endif()
