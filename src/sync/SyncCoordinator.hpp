@@ -3,6 +3,7 @@
 
 #include <dpp/dpp.h>
 
+#include <condition_variable>
 #include <cstdint>
 #include <mutex>
 #include <optional>
@@ -44,6 +45,7 @@ private:
   struct PendingThreadCreate {
     uint64_t guild_id = 0;
     uint64_t forum_channel_id = 0;
+    uint64_t creator_discord_id = 0;
     std::string repo_full_name;
     std::string title;
     std::vector<uint64_t> applied_tags;
@@ -51,14 +53,18 @@ private:
 
   void on_ready(const dpp::ready_t& event);
   void on_slash_command(const dpp::slashcommand_t& event);
+  void on_autocomplete(const dpp::autocomplete_t& event);
   void on_discord_thread_create(const DiscordThreadEvent& event);
   void on_discord_thread_update(const DiscordThreadEvent& event);
+  void on_discord_thread_delete(const DiscordThreadDeleteEvent& event);
   void on_discord_message_create(const DiscordMessageEvent& event);
   void on_discord_message_update(const DiscordMessageEvent& event);
   void on_discord_message_delete(const DiscordMessageDeleteEvent& event);
 
   void handle_bind_command(const dpp::slashcommand_t& event);
   void handle_unbind_command(const dpp::slashcommand_t& event);
+  void handle_create_command(const dpp::slashcommand_t& event);
+  void handle_mark_command(const dpp::slashcommand_t& event);
   void handle_close_or_reopen_command(const dpp::slashcommand_t& event, bool closing);
   void handle_status_command(const dpp::slashcommand_t& event);
   void handle_import_command(const dpp::slashcommand_t& event);
@@ -68,6 +74,7 @@ private:
   void handle_issue_edited(const IssueEditedEvent& ev);
   void handle_issue_state_changed(const IssueStateChangedEvent& ev);
   void handle_issue_labels_changed(const IssueLabelsChangedEvent& ev);
+  void handle_issue_deleted(const IssueDeletedEvent& ev);
   void handle_comment_created(const CommentCreatedEvent& ev);
   void handle_comment_edited(const CommentEditedEvent& ev);
   void handle_comment_deleted(const CommentDeletedEvent& ev);
@@ -85,6 +92,18 @@ private:
   JobExecutionResult run_edit_discord_message(const OutboxJob& job);
   JobExecutionResult run_delete_discord_message(const OutboxJob& job);
   JobExecutionResult run_update_discord_thread(const OutboxJob& job);
+  JobExecutionResult run_delete_discord_thread(const OutboxJob& job);
+
+  std::optional<std::string> resolve_guild_repo(
+      const dpp::slashcommand_t& event,
+      const std::optional<std::string>& repo_opt,
+      std::string* error_out);
+  std::optional<SyncedThread> resolve_thread_target(
+      uint64_t guild_id,
+      const std::optional<std::string>& target_opt,
+      const std::optional<std::string>& repo_opt,
+      std::optional<uint64_t> fallback_channel_id,
+      std::string* error_out);
 
   std::pair<std::optional<AuthMode>, std::optional<int64_t>> resolve_repo_auth(
       uint64_t guild_id, const std::string& repo_full_name);
@@ -106,6 +125,8 @@ private:
   OutboxWorker& outbox_worker_;
 
   std::mutex pending_mtx_;
+  std::condition_variable inflight_cv_;
+  std::unordered_map<std::string, int> inflight_repo_creates_;
   std::unordered_map<uint64_t, PendingThreadCreate> pending_thread_creates_;
   std::unordered_set<uint64_t> creating_threads_;
 };

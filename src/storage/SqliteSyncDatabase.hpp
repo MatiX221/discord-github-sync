@@ -54,6 +54,8 @@ public:
                                                    uint64_t forum_channel_id) override;
   std::vector<SyncedThread> find_threads_by_issue(const std::string& repo_full_name,
                                                   int number) override;
+  std::vector<SyncedThread> find_threads_by_guild(uint64_t guild_id,
+                                                  size_t limit = 50) override;
 
   std::optional<SyncedMessage> find_message_by_discord_id(uint64_t discord_msg_id) override;
   std::optional<SyncedMessage> find_message_by_github_id(uint64_t thread_id,
@@ -76,6 +78,7 @@ public:
   std::optional<PendingVerification> consume_pending_verification(
       const std::string& nonce, int64_t now_epoch_sec) override;
 
+  void delete_thread(uint64_t thread_id) override;
   void delete_message(uint64_t discord_msg_id) override;
   void delete_route(uint64_t guild_id,
                     const std::string& repo_full_name,

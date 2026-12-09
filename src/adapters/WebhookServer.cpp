@@ -293,6 +293,13 @@ void WebhookServer::register_routes() {
         ev.entity_type = entity_type;
         ev.labels = extract_labels(item);
         event_handler_(std::move(ev));
+      } else if (action == "deleted") {
+        IssueDeletedEvent ev;
+        ev.repo_full_name = repo;
+        ev.number = number;
+        ev.entity_type = entity_type;
+        ev.actor = actor;
+        event_handler_(std::move(ev));
       }
     } else if (gh_event == "issue_comment") {
       if (!payload.contains("issue") || !payload["issue"].is_object() ||

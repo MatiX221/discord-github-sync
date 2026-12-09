@@ -312,6 +312,109 @@ GitHubHttpResult GitHubClient::set_issue_labels(const std::string& repo_full_nam
                         dpp::m_put, payload.dump(), mode, installation_id);
 }
 
+std::optional<std::vector<std::string>> GitHubClient::get_issue_labels(
+    const std::string& repo_full_name,
+    int number,
+    std::optional<AuthMode> mode,
+    std::optional<int64_t> installation_id) {
+  GitHubHttpResult res = request_authed(
+      repo_full_name, "/repos/" + repo_full_name + "/issues/" + std::to_string(number) + "/labels",
+      dpp::m_get, "", mode, installation_id);
+  if (!res.is_success()) {
+    return std::nullopt;
+  }
+  auto parsed = json::parse(res.body, nullptr, false);
+  if (parsed.is_discarded() || !parsed.is_array()) {
+    return std::nullopt;
+  }
+  std::vector<std::string> labels;
+  for (const auto& lbl : parsed) {
+    if (lbl.is_object() && lbl.contains("name") && lbl["name"].is_string()) {
+      labels.push_back(lbl["name"].get<std::string>());
+    }
+  }
+  return labels;
+}
+
+std::optional<int> GitHubClient::find_duplicate_canonical_issue(
+    const std::string& repo_full_name,
+    int number,
+    std::optional<AuthMode> mode,
+    std::optional<int64_t> installation_id) {
+  if (!is_valid_repo_name(repo_full_name) || number <= 0) {
+    return std::nullopt;
+  }
+  const auto slash = repo_full_name.find('/');
+  const std::string owner = repo_full_name.substr(0, slash);
+  const std::string name = repo_full_name.substr(slash + 1);
+
+  static constexpr const char* kQuery = R"gql(
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    issueOrPullRequest(number: $number) {
+      ... on Issue {
+        timelineItems(itemTypes: [MARKED_AS_DUPLICATE_EVENT], last: 1) {
+          nodes {
+            ... on MarkedAsDuplicateEvent {
+              canonical {
+                ... on Issue { number }
+                ... on PullRequest { number }
+              }
+            }
+          }
+        }
+      }
+      ... on PullRequest {
+        timelineItems(itemTypes: [MARKED_AS_DUPLICATE_EVENT], last: 1) {
+          nodes {
+            ... on MarkedAsDuplicateEvent {
+              canonical {
+                ... on Issue { number }
+                ... on PullRequest { number }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+)gql";
+
+  json payload = {
+      {"query", kQuery},
+      {"variables", {{"owner", owner}, {"name", name}, {"number", number}}},
+  };
+  GitHubHttpResult res =
+      request_authed(repo_full_name, "/graphql", dpp::m_post, payload.dump(), mode, installation_id);
+  if (!res.is_success()) {
+    return std::nullopt;
+  }
+  auto parsed = json::parse(res.body, nullptr, false);
+  if (parsed.is_discarded() || !parsed.contains("data") || !parsed["data"].is_object()) {
+    return std::nullopt;
+  }
+  const auto& repo_obj = parsed["data"].value("repository", json::object());
+  if (!repo_obj.is_object() || !repo_obj.contains("issueOrPullRequest") ||
+      !repo_obj["issueOrPullRequest"].is_object()) {
+    return std::nullopt;
+  }
+  const auto& item = repo_obj["issueOrPullRequest"];
+  if (!item.contains("timelineItems") || !item["timelineItems"].is_object()) {
+    return std::nullopt;
+  }
+  const auto& nodes = item["timelineItems"].value("nodes", json::array());
+  if (!nodes.is_array() || nodes.empty()) {
+    return std::nullopt;
+  }
+  const auto& last = nodes.back();
+  if (last.is_object() && last.contains("canonical") && last["canonical"].is_object() &&
+      last["canonical"].contains("number") && last["canonical"]["number"].is_number_integer()) {
+    return last["canonical"]["number"].get<int>();
+  }
+  return std::nullopt;
+}
+
 GitHubCommentCreateResult GitHubClient::create_comment(const std::string& repo_full_name,
                                                        int number,
                                                        const std::string& body,

@@ -58,6 +58,8 @@ public:
                                                            uint64_t forum_channel_id) = 0;
   virtual std::vector<SyncedThread> find_threads_by_issue(const std::string& repo_full_name,
                                                           int number) = 0;
+  virtual std::vector<SyncedThread> find_threads_by_guild(uint64_t guild_id,
+                                                          size_t limit = 50) = 0;
 
   virtual std::optional<SyncedMessage> find_message_by_discord_id(uint64_t discord_msg_id) = 0;
   virtual std::optional<SyncedMessage> find_message_by_github_id(uint64_t thread_id,
@@ -82,6 +84,7 @@ public:
       const std::string& nonce, int64_t now_epoch_sec) = 0;
 
   // Deletions & atomic queue operations
+  virtual void delete_thread(uint64_t thread_id) = 0;
   virtual void delete_message(uint64_t discord_msg_id) = 0;
   virtual void delete_route(uint64_t guild_id,
                             const std::string& repo_full_name,

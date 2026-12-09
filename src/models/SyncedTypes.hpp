@@ -29,6 +29,7 @@ struct SyncedThread {
   IssueState state = IssueState::Open;
   std::string title;
   std::string applied_tags_json = "[]";
+  uint64_t creator_discord_id = 0;
 };
 
 struct SyncedMessage {
@@ -101,6 +102,13 @@ struct IssueLabelsChangedEvent {
   std::vector<std::string> labels;
 };
 
+struct IssueDeletedEvent {
+  std::string repo_full_name;
+  int number = 0;
+  EntityType entity_type = EntityType::Issue;
+  std::string actor;
+};
+
 struct CommentCreatedEvent {
   std::string repo_full_name;
   int number = 0;
@@ -138,6 +146,7 @@ using SyncEvent = std::variant<
     IssueEditedEvent,
     IssueStateChangedEvent,
     IssueLabelsChangedEvent,
+    IssueDeletedEvent,
     CommentCreatedEvent,
     CommentEditedEvent,
     CommentDeletedEvent,

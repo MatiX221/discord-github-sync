@@ -112,6 +112,12 @@ void DiscordAdapter::attach_callbacks(DiscordEventCallbacks callbacks) {
     }
   });
 
+  cluster_.on_autocomplete([this](const dpp::autocomplete_t& event) {
+    if (callbacks_.on_autocomplete) {
+      callbacks_.on_autocomplete(event);
+    }
+  });
+
   cluster_.on_thread_create([this](const dpp::thread_create_t& event) {
     if (!callbacks_.on_thread_create) {
       return;
@@ -120,6 +126,7 @@ void DiscordAdapter::attach_callbacks(DiscordEventCallbacks callbacks) {
     ev.thread_id = static_cast<uint64_t>(event.created.id);
     ev.guild_id = static_cast<uint64_t>(event.created.guild_id);
     ev.forum_channel_id = static_cast<uint64_t>(event.created.parent_id);
+    ev.owner_id = static_cast<uint64_t>(event.created.owner_id);
     ev.name = event.created.name;
     ev.archived = event.created.metadata.archived;
     ev.locked = event.created.metadata.locked;
@@ -135,11 +142,23 @@ void DiscordAdapter::attach_callbacks(DiscordEventCallbacks callbacks) {
     ev.thread_id = static_cast<uint64_t>(event.updated.id);
     ev.guild_id = static_cast<uint64_t>(event.updated.guild_id);
     ev.forum_channel_id = static_cast<uint64_t>(event.updated.parent_id);
+    ev.owner_id = static_cast<uint64_t>(event.updated.owner_id);
     ev.name = event.updated.name;
     ev.archived = event.updated.metadata.archived;
     ev.locked = event.updated.metadata.locked;
     ev.applied_tags = convert_snowflakes(event.updated.applied_tags);
     callbacks_.on_thread_update(ev);
+  });
+
+  cluster_.on_thread_delete([this](const dpp::thread_delete_t& event) {
+    if (!callbacks_.on_thread_delete) {
+      return;
+    }
+    DiscordThreadDeleteEvent ev;
+    ev.thread_id = static_cast<uint64_t>(event.deleted.id);
+    ev.guild_id = static_cast<uint64_t>(event.deleted.guild_id);
+    ev.forum_channel_id = static_cast<uint64_t>(event.deleted.parent_id);
+    callbacks_.on_thread_delete(ev);
   });
 
   cluster_.on_message_create([this](const dpp::message_create_t& event) {
@@ -199,6 +218,16 @@ void DiscordAdapter::attach_callbacks(DiscordEventCallbacks callbacks) {
 
 void DiscordAdapter::register_global_commands(const std::vector<dpp::slashcommand>& commands) {
   cluster_.global_bulk_command_create(commands);
+}
+
+void DiscordAdapter::reply_autocomplete(const dpp::autocomplete_t& event,
+                                          const std::vector<dpp::command_option_choice>& choices) {
+  dpp::interaction_response resp(dpp::ir_autocomplete_reply);
+  const std::size_t limit = std::min<std::size_t>(choices.size(), 25);
+  for (std::size_t i = 0; i < limit; ++i) {
+    resp.add_autocomplete_choice(choices[i]);
+  }
+  cluster_.interaction_response_create(event.command.id, event.command.token, resp);
 }
 
 DiscordThreadCreateResult DiscordAdapter::create_forum_thread(
@@ -312,6 +341,38 @@ DiscordSimpleResult DiscordAdapter::edit_thread(
     DiscordSimpleResult timeout_res;
     timeout_res.retryable = true;
     timeout_res.error_message = "Discord edit_thread timed out";
+    return timeout_res;
+  }
+  return future.get();
+}
+
+DiscordSimpleResult DiscordAdapter::delete_thread(uint64_t thread_id) {
+  auto promise = std::make_shared<std::promise<DiscordSimpleResult>>();
+  auto future = promise->get_future();
+
+  cluster_.channel_delete(
+      dpp::snowflake(thread_id),
+      [promise](const dpp::confirmation_callback_t& cc) {
+        DiscordSimpleResult res;
+        if (cc.is_error()) {
+          if (cc.http_info.status == 404) {
+            res.ok = true;
+          } else {
+            apply_http_error_metadata(res, cc);
+          }
+        } else {
+          res.ok = true;
+        }
+        try {
+          promise->set_value(std::move(res));
+        } catch (const std::future_error&) {
+        }
+      });
+
+  if (future.wait_for(kDiscordRestTimeout) != std::future_status::ready) {
+    DiscordSimpleResult timeout_res;
+    timeout_res.retryable = true;
+    timeout_res.error_message = "Discord delete_thread timed out";
     return timeout_res;
   }
   return future.get();

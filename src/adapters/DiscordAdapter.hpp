@@ -20,10 +20,17 @@ struct DiscordThreadEvent {
   uint64_t thread_id = 0;
   uint64_t guild_id = 0;
   uint64_t forum_channel_id = 0;
+  uint64_t owner_id = 0;
   std::string name;
   bool archived = false;
   bool locked = false;
   std::vector<uint64_t> applied_tags;
+};
+
+struct DiscordThreadDeleteEvent {
+  uint64_t thread_id = 0;
+  uint64_t guild_id = 0;
+  uint64_t forum_channel_id = 0;
 };
 
 struct DiscordMessageEvent {
@@ -73,8 +80,10 @@ struct DiscordSimpleResult {
 struct DiscordEventCallbacks {
   std::function<void(const dpp::ready_t&)> on_ready;
   std::function<void(const dpp::slashcommand_t&)> on_slash_command;
+  std::function<void(const dpp::autocomplete_t&)> on_autocomplete;
   std::function<void(const DiscordThreadEvent&)> on_thread_create;
   std::function<void(const DiscordThreadEvent&)> on_thread_update;
+  std::function<void(const DiscordThreadDeleteEvent&)> on_thread_delete;
   std::function<void(const DiscordMessageEvent&)> on_message_create;
   std::function<void(const DiscordMessageEvent&)> on_message_update;
   std::function<void(const DiscordMessageDeleteEvent&)> on_message_delete;
@@ -86,6 +95,8 @@ public:
 
   void attach_callbacks(DiscordEventCallbacks callbacks);
   void register_global_commands(const std::vector<dpp::slashcommand>& commands);
+  void reply_autocomplete(const dpp::autocomplete_t& event,
+                          const std::vector<dpp::command_option_choice>& choices);
 
   DiscordThreadCreateResult create_forum_thread(
       uint64_t forum_channel_id,
@@ -99,6 +110,7 @@ public:
                                   std::optional<bool> archived,
                                   std::optional<bool> locked,
                                   const std::optional<std::vector<uint64_t>>& applied_tags);
+  DiscordSimpleResult delete_thread(uint64_t thread_id);
 
   DiscordMessageResult post_message(uint64_t thread_id, const std::string& content);
   DiscordSimpleResult edit_message(uint64_t thread_id,

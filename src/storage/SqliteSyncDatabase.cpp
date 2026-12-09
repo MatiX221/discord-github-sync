@@ -144,6 +144,7 @@ SyncedThread read_thread(const Statement& st) {
   t.state = issue_state_from_string(st.col_text(6));
   t.title = st.col_text(7);
   t.applied_tags_json = st.col_text(8);
+  t.creator_discord_id = st.col_uint64(9);
   return t;
 }
 
@@ -255,6 +256,7 @@ void SqliteSyncDatabase::initialize() {
       state TEXT NOT NULL DEFAULT 'open',
       title TEXT NOT NULL,
       applied_tags_json TEXT NOT NULL DEFAULT '[]',
+      creator_discord_id INTEGER NOT NULL DEFAULT 0,
       UNIQUE (repo_full_name, number, forum_channel_id)
     );
     CREATE INDEX IF NOT EXISTS idx_synced_threads_issue ON synced_threads(repo_full_name, number);
@@ -303,6 +305,21 @@ void SqliteSyncDatabase::initialize() {
     CREATE INDEX IF NOT EXISTS idx_outbox_ready ON outbox_jobs(next_run_at, id);
     CREATE INDEX IF NOT EXISTS idx_outbox_ordering ON outbox_jobs(ordering_key, id);
   )sql");
+
+  // Migrate existing databases to track creator_discord_id on synced_threads.
+  bool has_creator_col = false;
+  {
+    Statement col_st(db_, "PRAGMA table_info(synced_threads);");
+    while (col_st.step_row()) {
+      if (col_st.col_text(1) == "creator_discord_id") {
+        has_creator_col = true;
+        break;
+      }
+    }
+  }
+  if (!has_creator_col) {
+    exec_sql("ALTER TABLE synced_threads ADD COLUMN creator_discord_id INTEGER NOT NULL DEFAULT 0;");
+  }
 }
 
 void SqliteSyncDatabase::shutdown() {
@@ -364,12 +381,16 @@ void SqliteSyncDatabase::insert(const ChannelRoute& route) {
 void SqliteSyncDatabase::insert(const SyncedThread& thread) {
   std::lock_guard<std::mutex> lock(mtx_);
   Statement st(db_, R"sql(
-    INSERT INTO synced_threads (thread_id, guild_id, forum_channel_id, repo_full_name, number, entity_type, state, title, applied_tags_json)
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+    INSERT INTO synced_threads (thread_id, guild_id, forum_channel_id, repo_full_name, number, entity_type, state, title, applied_tags_json, creator_discord_id)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
     ON CONFLICT(thread_id) DO UPDATE SET
       state = excluded.state,
       title = excluded.title,
-      applied_tags_json = excluded.applied_tags_json;
+      applied_tags_json = excluded.applied_tags_json,
+      creator_discord_id = CASE
+        WHEN synced_threads.creator_discord_id != 0 THEN synced_threads.creator_discord_id
+        ELSE excluded.creator_discord_id
+      END;
   )sql");
   st.bind_uint64(1, thread.thread_id);
   st.bind_uint64(2, thread.guild_id);
@@ -380,6 +401,7 @@ void SqliteSyncDatabase::insert(const SyncedThread& thread) {
   st.bind_text(7, issue_state_to_string(thread.state));
   st.bind_text(8, thread.title);
   st.bind_text(9, thread.applied_tags_json);
+  st.bind_uint64(10, thread.creator_discord_id);
   st.step_done();
 }
 
@@ -635,7 +657,7 @@ std::vector<ChannelRoute> SqliteSyncDatabase::find_routes_by_guild(uint64_t guil
 std::optional<SyncedThread> SqliteSyncDatabase::find_thread_by_id(uint64_t thread_id) {
   std::lock_guard<std::mutex> lock(mtx_);
   Statement st(db_, R"sql(
-    SELECT thread_id, guild_id, forum_channel_id, repo_full_name, number, entity_type, state, title, applied_tags_json
+    SELECT thread_id, guild_id, forum_channel_id, repo_full_name, number, entity_type, state, title, applied_tags_json, creator_discord_id
     FROM synced_threads
     WHERE thread_id = ?1;
   )sql");
@@ -650,7 +672,7 @@ std::optional<SyncedThread> SqliteSyncDatabase::find_thread_by_issue(
     const std::string& repo_full_name, int number, uint64_t forum_channel_id) {
   std::lock_guard<std::mutex> lock(mtx_);
   Statement st(db_, R"sql(
-    SELECT thread_id, guild_id, forum_channel_id, repo_full_name, number, entity_type, state, title, applied_tags_json
+    SELECT thread_id, guild_id, forum_channel_id, repo_full_name, number, entity_type, state, title, applied_tags_json, creator_discord_id
     FROM synced_threads
     WHERE repo_full_name = ?1 AND number = ?2 AND forum_channel_id = ?3;
   )sql");
@@ -667,12 +689,30 @@ std::vector<SyncedThread> SqliteSyncDatabase::find_threads_by_issue(
     const std::string& repo_full_name, int number) {
   std::lock_guard<std::mutex> lock(mtx_);
   Statement st(db_, R"sql(
-    SELECT thread_id, guild_id, forum_channel_id, repo_full_name, number, entity_type, state, title, applied_tags_json
+    SELECT thread_id, guild_id, forum_channel_id, repo_full_name, number, entity_type, state, title, applied_tags_json, creator_discord_id
     FROM synced_threads
     WHERE repo_full_name = ?1 AND number = ?2;
   )sql");
   st.bind_text(1, repo_full_name);
   st.bind_int(2, number);
+  std::vector<SyncedThread> result;
+  while (st.step_row()) {
+    result.push_back(read_thread(st));
+  }
+  return result;
+}
+
+std::vector<SyncedThread> SqliteSyncDatabase::find_threads_by_guild(uint64_t guild_id, size_t limit) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  Statement st(db_, R"sql(
+    SELECT thread_id, guild_id, forum_channel_id, repo_full_name, number, entity_type, state, title, applied_tags_json, creator_discord_id
+    FROM synced_threads
+    WHERE guild_id = ?1
+    ORDER BY number DESC
+    LIMIT ?2;
+  )sql");
+  st.bind_uint64(1, guild_id);
+  st.bind_int64(2, static_cast<int64_t>(limit));
   std::vector<SyncedThread> result;
   while (st.step_row()) {
     result.push_back(read_thread(st));
@@ -877,6 +917,27 @@ std::optional<PendingVerification> SqliteSyncDatabase::consume_pending_verificat
 
     exec_sql("COMMIT;");
     return found;
+  } catch (...) {
+    sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+    throw;
+  }
+}
+
+void SqliteSyncDatabase::delete_thread(uint64_t thread_id) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  exec_sql("BEGIN IMMEDIATE;");
+  try {
+    {
+      Statement del_msgs(db_, "DELETE FROM synced_messages WHERE thread_id = ?1;");
+      del_msgs.bind_uint64(1, thread_id);
+      del_msgs.step_done();
+    }
+    {
+      Statement del_th(db_, "DELETE FROM synced_threads WHERE thread_id = ?1;");
+      del_th.bind_uint64(1, thread_id);
+      del_th.step_done();
+    }
+    exec_sql("COMMIT;");
   } catch (...) {
     sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
     throw;

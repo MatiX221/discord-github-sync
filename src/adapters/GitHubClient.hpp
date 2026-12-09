@@ -98,6 +98,16 @@ public:
                                     std::optional<AuthMode> mode,
                                     std::optional<int64_t> installation_id);
 
+  std::optional<std::vector<std::string>> get_issue_labels(const std::string& repo_full_name,
+                                                           int number,
+                                                           std::optional<AuthMode> mode,
+                                                           std::optional<int64_t> installation_id);
+
+  std::optional<int> find_duplicate_canonical_issue(const std::string& repo_full_name,
+                                                    int number,
+                                                    std::optional<AuthMode> mode,
+                                                    std::optional<int64_t> installation_id);
+
   GitHubCommentCreateResult create_comment(const std::string& repo_full_name,
                                            int number,
                                            const std::string& body,

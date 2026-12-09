@@ -27,7 +27,8 @@ SYNCBOT_DEFINE_STRING_ENUM(TargetPlatform, target_platform, SYNCBOT_TARGET_PLATF
   X(PostDiscordMessage, "post_discord_message")     \
   X(EditDiscordMessage, "edit_discord_message")     \
   X(DeleteDiscordMessage, "delete_discord_message") \
-  X(UpdateDiscordThread, "update_discord_thread")
+  X(UpdateDiscordThread, "update_discord_thread")   \
+  X(DeleteDiscordThread, "delete_discord_thread")
 
 SYNCBOT_DEFINE_STRING_ENUM(OutboxAction, outbox_action, SYNCBOT_OUTBOX_ACTION_ITEMS)
 #undef SYNCBOT_OUTBOX_ACTION_ITEMS
