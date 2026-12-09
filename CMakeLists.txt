@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(discord-github-sync VERSION 0.1.0 LANGUAGES CXX)
+project(discord-github-sync VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -28,8 +28,28 @@ if(SYNC_LIB_SOURCES)
   )
 
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/storage")
-    find_package(SQLite3 REQUIRED)
-    target_link_libraries(sync_bot_lib PUBLIC SQLite::SQLite3)
+    find_package(SQLite3 QUIET)
+    if(SQLite3_FOUND)
+      target_link_libraries(sync_bot_lib PUBLIC SQLite::SQLite3)
+    else()
+      get_filename_component(_cmake_bin_dir "${CMAKE_COMMAND}" DIRECTORY)
+      if(WIN32 AND NOT DEFINED CMAKE_TLS_CAINFO AND EXISTS "${_cmake_bin_dir}/curl-ca-bundle.crt")
+        set(CMAKE_TLS_CAINFO "${_cmake_bin_dir}/curl-ca-bundle.crt")
+      endif()
+      include(FetchContent)
+      FetchContent_Declare(
+        sqlite3_amalgamation
+        URL https://sqlite.org/2024/sqlite-amalgamation-3470200.zip
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+      )
+      FetchContent_MakeAvailable(sqlite3_amalgamation)
+      add_library(sqlite3_local STATIC "${sqlite3_amalgamation_SOURCE_DIR}/sqlite3.c")
+      target_include_directories(sqlite3_local PUBLIC "${sqlite3_amalgamation_SOURCE_DIR}")
+      if(UNIX)
+        target_link_libraries(sqlite3_local PUBLIC ${CMAKE_DL_LIBS})
+      endif()
+      target_link_libraries(sync_bot_lib PUBLIC sqlite3_local)
+    endif()
   endif()
 
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/auth")

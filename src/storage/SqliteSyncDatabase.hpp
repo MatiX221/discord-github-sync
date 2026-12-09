@@ -1,0 +1,102 @@
+#ifndef SYNCBOT_STORAGE_SQLITE_SYNC_DATABASE_HPP
+#define SYNCBOT_STORAGE_SQLITE_SYNC_DATABASE_HPP
+
+#include <sqlite3.h>
+
+#include <mutex>
+#include <string>
+
+#include "storage/ISyncDatabase.hpp"
+
+namespace syncbot {
+
+class SqliteSyncDatabase final : public ISyncDatabase {
+public:
+  explicit SqliteSyncDatabase(std::string db_path);
+  ~SqliteSyncDatabase() override;
+
+  SqliteSyncDatabase(const SqliteSyncDatabase&) = delete;
+  SqliteSyncDatabase& operator=(const SqliteSyncDatabase&) = delete;
+
+  void initialize() override;
+  void shutdown() override;
+
+  void insert(const RepoBinding& binding) override;
+  void insert(const ChannelRoute& route) override;
+  void insert(const SyncedThread& thread) override;
+  void insert(const SyncedMessage& message) override;
+  void insert(const ForumWebhook& webhook) override;
+  int64_t insert(const OutboxJob& job) override;
+
+  void update(const SyncedThread& thread) override;
+  void update(const SyncedMessage& message) override;
+  void update_job_retry(int64_t job_id, int attempts, int64_t next_run_at,
+                        const std::string& last_error) override;
+
+  void upsert_repo_installation(const std::string& repo_full_name,
+                                int64_t installation_id) override;
+  void remove_repo_installation(const std::string& repo_full_name) override;
+  std::optional<int64_t> find_installation_id(const std::string& repo_full_name) override;
+
+  std::optional<RepoBinding> find_binding(uint64_t guild_id,
+                                          const std::string& repo_full_name) override;
+  std::vector<RepoBinding> find_bindings_by_guild(uint64_t guild_id) override;
+  std::vector<RepoBinding> find_bindings_by_repo(const std::string& repo_full_name) override;
+
+  std::vector<ChannelRoute> find_active_routes(const std::string& repo_full_name,
+                                               EntityType type) override;
+  std::vector<ChannelRoute> find_routes_by_forum(uint64_t forum_channel_id) override;
+  std::vector<ChannelRoute> find_routes_by_guild(uint64_t guild_id) override;
+
+  std::optional<SyncedThread> find_thread_by_id(uint64_t thread_id) override;
+  std::optional<SyncedThread> find_thread_by_issue(const std::string& repo_full_name,
+                                                   int number,
+                                                   uint64_t forum_channel_id) override;
+  std::vector<SyncedThread> find_threads_by_issue(const std::string& repo_full_name,
+                                                  int number) override;
+
+  std::optional<SyncedMessage> find_message_by_discord_id(uint64_t discord_msg_id) override;
+  std::optional<SyncedMessage> find_message_by_github_id(uint64_t thread_id,
+                                                         int64_t github_comment_id) override;
+  std::vector<SyncedMessage> find_messages_by_github_id(int64_t github_comment_id) override;
+  std::optional<SyncedMessage> find_starter_message(uint64_t thread_id) override;
+
+  std::optional<ForumWebhook> find_forum_webhook(uint64_t forum_channel_id) override;
+  void delete_forum_webhook(uint64_t forum_channel_id) override;
+
+  std::optional<uint64_t> find_discord_tag(uint64_t forum_channel_id,
+                                           const std::string& github_label) override;
+  std::optional<std::string> find_github_label(uint64_t forum_channel_id,
+                                               uint64_t discord_tag_id) override;
+  void upsert_tag_mapping(uint64_t forum_channel_id,
+                          const std::string& github_label,
+                          uint64_t discord_tag_id) override;
+
+  void save_pending_verification(const PendingVerification& pending) override;
+  std::optional<PendingVerification> consume_pending_verification(
+      const std::string& nonce, int64_t now_epoch_sec) override;
+
+  void delete_message(uint64_t discord_msg_id) override;
+  void delete_route(uint64_t guild_id,
+                    const std::string& repo_full_name,
+                    std::optional<EntityType> type) override;
+  void delete_binding_if_unused(uint64_t guild_id,
+                                const std::string& repo_full_name) override;
+
+  std::optional<OutboxJob> claim_next_ready_job(int64_t now_epoch_sec,
+                                                int max_attempts) override;
+  void complete_job(int64_t job_id) override;
+  size_t pending_job_count() override;
+  size_t failed_job_count(int max_attempts) override;
+
+private:
+  void exec_sql(const char* sql);
+
+  std::string db_path_;
+  sqlite3* db_ = nullptr;
+  std::mutex mtx_;
+};
+
+}  // namespace syncbot
+
+#endif  // SYNCBOT_STORAGE_SQLITE_SYNC_DATABASE_HPP
