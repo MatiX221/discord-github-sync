@@ -22,7 +22,7 @@ namespace syncbot {
 
 namespace {
 
-using json = dpp::nlohmann::json;
+using json = nlohmann::json;
 
 constexpr std::size_t kMaxWebhookPayloadBytes = 10 * 1024 * 1024;
 

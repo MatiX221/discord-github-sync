@@ -25,7 +25,7 @@ namespace syncbot {
 
 namespace {
 
-using json = dpp::nlohmann::json;
+using json = nlohmann::json;
 
 constexpr std::chrono::seconds kDiscordRestTimeout{25};
 constexpr const char* kSyncWebhookName = "GitHub Sync";

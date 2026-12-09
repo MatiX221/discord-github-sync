@@ -26,7 +26,7 @@ namespace syncbot {
 
 namespace {
 
-using json = dpp::nlohmann::json;
+using json = nlohmann::json;
 
 constexpr std::chrono::seconds kHttpTimeout{25};
 constexpr const char* kGitHubApiVersion = "2022-11-28";

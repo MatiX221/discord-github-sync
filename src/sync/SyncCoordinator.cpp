@@ -35,7 +35,7 @@ namespace syncbot {
 
 namespace {
 
-using json = dpp::nlohmann::json;
+using json = nlohmann::json;
 
 constexpr int64_t kVerificationTtlSeconds = 600;
 
