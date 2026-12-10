@@ -63,6 +63,7 @@ private:
 
   void handle_bind_command(const dpp::slashcommand_t& event);
   void handle_unbind_command(const dpp::slashcommand_t& event);
+  void handle_link_command(const dpp::slashcommand_t& event);
   void handle_create_command(const dpp::slashcommand_t& event);
   void handle_mark_command(const dpp::slashcommand_t& event);
   void handle_close_or_reopen_command(const dpp::slashcommand_t& event, bool closing);
@@ -107,6 +108,8 @@ private:
 
   std::pair<std::optional<AuthMode>, std::optional<int64_t>> resolve_repo_auth(
       uint64_t guild_id, const std::string& repo_full_name);
+  std::optional<std::string> resolve_linked_user_token(uint64_t discord_user_id,
+                                                       bool force_refresh = false);
 
   std::string format_thread_title(uint64_t guild_id,
                                   const std::string& repo_full_name,
@@ -127,6 +130,7 @@ private:
   std::mutex pending_mtx_;
   std::condition_variable inflight_cv_;
   std::unordered_map<std::string, int> inflight_repo_creates_;
+  std::unordered_map<std::string, int> inflight_repo_comments_;
   std::unordered_map<uint64_t, PendingThreadCreate> pending_thread_creates_;
   std::unordered_set<uint64_t> creating_threads_;
 };

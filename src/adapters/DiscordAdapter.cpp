@@ -174,6 +174,7 @@ void DiscordAdapter::attach_callbacks(DiscordEventCallbacks callbacks) {
     }
     ev.author_id = static_cast<uint64_t>(event.msg.author.id);
     ev.author_username = event.msg.author.username;
+    ev.author_avatar_url = event.msg.author.get_avatar_url();
     ev.is_bot = event.msg.author.is_bot();
     if (event.msg.webhook_id != 0) {
       ev.webhook_id = static_cast<uint64_t>(event.msg.webhook_id);
@@ -196,6 +197,7 @@ void DiscordAdapter::attach_callbacks(DiscordEventCallbacks callbacks) {
     }
     ev.author_id = static_cast<uint64_t>(event.msg.author.id);
     ev.author_username = event.msg.author.username;
+    ev.author_avatar_url = event.msg.author.get_avatar_url();
     ev.is_bot = event.msg.author.is_bot();
     if (event.msg.webhook_id != 0) {
       ev.webhook_id = static_cast<uint64_t>(event.msg.webhook_id);

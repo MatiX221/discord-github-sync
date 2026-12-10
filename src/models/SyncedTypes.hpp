@@ -39,6 +39,19 @@ struct SyncedMessage {
   std::optional<uint64_t> webhook_id;
   bool is_starter = false;
   std::string content_hash;
+  uint64_t author_discord_id = 0;
+  bool posted_via_user_oauth = false;
+  std::string author_username;
+  std::string author_avatar_url;
+};
+
+struct LinkedGitHubUser {
+  uint64_t discord_user_id = 0;
+  std::string github_login;
+  std::string access_token;
+  std::string refresh_token;
+  int64_t expires_at = 0;
+  int64_t updated_at = 0;
 };
 
 struct ForumWebhook {
@@ -55,6 +68,7 @@ struct TagMapping {
 
 struct PendingVerification {
   std::string nonce;
+  std::string purpose = "bind";  // "bind" or "link"
   uint64_t guild_id = 0;
   uint64_t discord_user_id = 0;
   std::string repo_full_name;

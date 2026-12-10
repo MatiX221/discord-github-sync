@@ -78,6 +78,10 @@ public:
   std::optional<PendingVerification> consume_pending_verification(
       const std::string& nonce, int64_t now_epoch_sec) override;
 
+  void upsert_linked_user(const LinkedGitHubUser& user) override;
+  std::optional<LinkedGitHubUser> find_linked_user(uint64_t discord_user_id) override;
+  void delete_linked_user(uint64_t discord_user_id) override;
+
   void delete_thread(uint64_t thread_id) override;
   void delete_message(uint64_t discord_msg_id) override;
   void delete_route(uint64_t guild_id,

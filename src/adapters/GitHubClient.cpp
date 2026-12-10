@@ -164,12 +164,14 @@ GitHubHttpResult GitHubClient::request_raw(
   return future.get();
 }
 
-GitHubHttpResult GitHubClient::request_authed(const std::string& repo_full_name,
-                                              const std::string& path,
-                                              dpp::http_method method,
-                                              const std::string& body,
-                                              std::optional<AuthMode> mode,
-                                              std::optional<int64_t> installation_id) {
+GitHubHttpResult GitHubClient::request_authed(
+    const std::string& repo_full_name,
+    const std::string& path,
+    dpp::http_method method,
+    const std::string& body,
+    std::optional<AuthMode> mode,
+    std::optional<int64_t> installation_id,
+    const std::optional<std::string>& user_token_override) {
   if (!is_valid_repo_name(repo_full_name)) {
     GitHubHttpResult invalid;
     invalid.status = 400;
@@ -177,9 +179,15 @@ GitHubHttpResult GitHubClient::request_authed(const std::string& repo_full_name,
     return invalid;
   }
 
-  AuthHeaderResult auth = auth_provider_.get_auth_header(repo_full_name, mode, installation_id);
+  std::string auth_hdr;
+  if (user_token_override.has_value() && !user_token_override->empty()) {
+    auth_hdr = "Bearer " + *user_token_override;
+  } else {
+    AuthHeaderResult auth = auth_provider_.get_auth_header(repo_full_name, mode, installation_id);
+    auth_hdr = std::move(auth.authorization_header);
+  }
   std::multimap<std::string, std::string> headers = {
-      {"Authorization", auth.authorization_header},
+      {"Authorization", std::move(auth_hdr)},
       {"Accept", "application/vnd.github+json"},
       {"X-GitHub-Api-Version", kGitHubApiVersion},
       {"User-Agent", kUserAgent},
@@ -259,12 +267,14 @@ GitHubRepoCheck GitHubClient::verify_repo(const std::string& repo_full_name,
   }
 }
 
-GitHubIssueCreateResult GitHubClient::create_issue(const std::string& repo_full_name,
-                                                   const std::string& title,
-                                                   const std::string& body,
-                                                   const std::vector<std::string>& labels,
-                                                   std::optional<AuthMode> mode,
-                                                   std::optional<int64_t> installation_id) {
+GitHubIssueCreateResult GitHubClient::create_issue(
+    const std::string& repo_full_name,
+    const std::string& title,
+    const std::string& body,
+    const std::vector<std::string>& labels,
+    std::optional<AuthMode> mode,
+    std::optional<int64_t> installation_id,
+    const std::optional<std::string>& user_token_override) {
   json payload = {
       {"title", title},
       {"body", body},
@@ -275,7 +285,7 @@ GitHubIssueCreateResult GitHubClient::create_issue(const std::string& repo_full_
 
   GitHubIssueCreateResult out;
   out.http = request_authed(repo_full_name, "/repos/" + repo_full_name + "/issues", dpp::m_post,
-                            payload.dump(), mode, installation_id);
+                            payload.dump(), mode, installation_id, user_token_override);
   if (out.http.is_success()) {
     auto parsed = json::parse(out.http.body, nullptr, false);
     if (!parsed.is_discarded()) {
@@ -286,12 +296,14 @@ GitHubIssueCreateResult GitHubClient::create_issue(const std::string& repo_full_
   return out;
 }
 
-GitHubHttpResult GitHubClient::edit_issue(const std::string& repo_full_name,
-                                          int number,
-                                          const std::optional<std::string>& title,
-                                          const std::optional<std::string>& body,
-                                          std::optional<AuthMode> mode,
-                                          std::optional<int64_t> installation_id) {
+GitHubHttpResult GitHubClient::edit_issue(
+    const std::string& repo_full_name,
+    int number,
+    const std::optional<std::string>& title,
+    const std::optional<std::string>& body,
+    std::optional<AuthMode> mode,
+    std::optional<int64_t> installation_id,
+    const std::optional<std::string>& user_token_override) {
   json payload = json::object();
   if (title.has_value()) {
     payload["title"] = *title;
@@ -301,15 +313,17 @@ GitHubHttpResult GitHubClient::edit_issue(const std::string& repo_full_name,
   }
   return request_authed(repo_full_name,
                         "/repos/" + repo_full_name + "/issues/" + std::to_string(number),
-                        dpp::m_patch, payload.dump(), mode, installation_id);
+                        dpp::m_patch, payload.dump(), mode, installation_id, user_token_override);
 }
 
-GitHubHttpResult GitHubClient::set_issue_state(const std::string& repo_full_name,
-                                               int number,
-                                               IssueState state,
-                                               const std::optional<std::string>& state_reason,
-                                               std::optional<AuthMode> mode,
-                                               std::optional<int64_t> installation_id) {
+GitHubHttpResult GitHubClient::set_issue_state(
+    const std::string& repo_full_name,
+    int number,
+    IssueState state,
+    const std::optional<std::string>& state_reason,
+    std::optional<AuthMode> mode,
+    std::optional<int64_t> installation_id,
+    const std::optional<std::string>& user_token_override) {
   json payload = {
       {"state", issue_state_to_string(state)},
   };
@@ -321,7 +335,7 @@ GitHubHttpResult GitHubClient::set_issue_state(const std::string& repo_full_name
 
   return request_authed(repo_full_name,
                         "/repos/" + repo_full_name + "/issues/" + std::to_string(number),
-                        dpp::m_patch, payload.dump(), mode, installation_id);
+                        dpp::m_patch, payload.dump(), mode, installation_id, user_token_override);
 }
 
 GitHubHttpResult GitHubClient::set_issue_labels(const std::string& repo_full_name,
@@ -438,17 +452,19 @@ query($owner: String!, $name: String!, $number: Int!) {
   return std::nullopt;
 }
 
-GitHubCommentCreateResult GitHubClient::create_comment(const std::string& repo_full_name,
-                                                       int number,
-                                                       const std::string& body,
-                                                       std::optional<AuthMode> mode,
-                                                       std::optional<int64_t> installation_id) {
+GitHubCommentCreateResult GitHubClient::create_comment(
+    const std::string& repo_full_name,
+    int number,
+    const std::string& body,
+    std::optional<AuthMode> mode,
+    std::optional<int64_t> installation_id,
+    const std::optional<std::string>& user_token_override) {
   json payload = {{"body", body}};
   GitHubCommentCreateResult out;
   out.http = request_authed(
       repo_full_name,
       "/repos/" + repo_full_name + "/issues/" + std::to_string(number) + "/comments",
-      dpp::m_post, payload.dump(), mode, installation_id);
+      dpp::m_post, payload.dump(), mode, installation_id, user_token_override);
   if (out.http.is_success()) {
     auto parsed = json::parse(out.http.body, nullptr, false);
     if (!parsed.is_discarded()) {
@@ -459,26 +475,30 @@ GitHubCommentCreateResult GitHubClient::create_comment(const std::string& repo_f
   return out;
 }
 
-GitHubHttpResult GitHubClient::edit_comment(const std::string& repo_full_name,
-                                            int64_t comment_id,
-                                            const std::string& body,
-                                            std::optional<AuthMode> mode,
-                                            std::optional<int64_t> installation_id) {
+GitHubHttpResult GitHubClient::edit_comment(
+    const std::string& repo_full_name,
+    int64_t comment_id,
+    const std::string& body,
+    std::optional<AuthMode> mode,
+    std::optional<int64_t> installation_id,
+    const std::optional<std::string>& user_token_override) {
   json payload = {{"body", body}};
   return request_authed(
       repo_full_name,
       "/repos/" + repo_full_name + "/issues/comments/" + std::to_string(comment_id),
-      dpp::m_patch, payload.dump(), mode, installation_id);
+      dpp::m_patch, payload.dump(), mode, installation_id, user_token_override);
 }
 
-GitHubHttpResult GitHubClient::delete_comment(const std::string& repo_full_name,
-                                              int64_t comment_id,
-                                              std::optional<AuthMode> mode,
-                                              std::optional<int64_t> installation_id) {
+GitHubHttpResult GitHubClient::delete_comment(
+    const std::string& repo_full_name,
+    int64_t comment_id,
+    std::optional<AuthMode> mode,
+    std::optional<int64_t> installation_id,
+    const std::optional<std::string>& user_token_override) {
   return request_authed(
       repo_full_name,
       "/repos/" + repo_full_name + "/issues/comments/" + std::to_string(comment_id),
-      dpp::m_delete, "", mode, installation_id);
+      dpp::m_delete, "", mode, installation_id, user_token_override);
 }
 
 std::vector<GitHubIssueSummary> GitHubClient::list_issues(const std::string& repo_full_name,
@@ -534,6 +554,17 @@ std::optional<std::string> GitHubClient::exchange_oauth_code(const std::string& 
                                                                const std::string& client_secret,
                                                                const std::string& code,
                                                                const std::string& redirect_uri) {
+  if (auto tok = exchange_oauth_code_full(client_id, client_secret, code, redirect_uri)) {
+    return tok->access_token;
+  }
+  return std::nullopt;
+}
+
+std::optional<GitHubOAuthToken> GitHubClient::exchange_oauth_code_full(
+    const std::string& client_id,
+    const std::string& client_secret,
+    const std::string& code,
+    const std::string& redirect_uri) {
   json payload = {
       {"client_id", client_id},
       {"client_secret", client_secret},
@@ -555,7 +586,77 @@ std::optional<std::string> GitHubClient::exchange_oauth_code(const std::string& 
       !parsed["access_token"].is_string()) {
     return std::nullopt;
   }
-  return parsed["access_token"].get<std::string>();
+  GitHubOAuthToken out;
+  out.access_token = parsed["access_token"].get<std::string>();
+  if (parsed.contains("refresh_token") && parsed["refresh_token"].is_string()) {
+    out.refresh_token = parsed["refresh_token"].get<std::string>();
+  }
+  if (parsed.contains("expires_in") && parsed["expires_in"].is_number_integer()) {
+    out.expires_in = parsed["expires_in"].get<int64_t>();
+  }
+  return out;
+}
+
+std::optional<GitHubOAuthToken> GitHubClient::refresh_oauth_token(
+    const std::string& client_id,
+    const std::string& client_secret,
+    const std::string& refresh_token) {
+  if (refresh_token.empty()) {
+    return std::nullopt;
+  }
+  json payload = {
+      {"client_id", client_id},
+      {"client_secret", client_secret},
+      {"grant_type", "refresh_token"},
+      {"refresh_token", refresh_token},
+  };
+  std::multimap<std::string, std::string> headers = {
+      {"Accept", "application/json"},
+      {"User-Agent", kUserAgent},
+  };
+
+  GitHubHttpResult res =
+      request_raw("https://github.com/login/oauth/access_token", dpp::m_post, payload.dump(), headers);
+  if (!res.is_success()) {
+    return std::nullopt;
+  }
+  auto parsed = json::parse(res.body, nullptr, false);
+  if (parsed.is_discarded() || !parsed.contains("access_token") ||
+      !parsed["access_token"].is_string()) {
+    return std::nullopt;
+  }
+  GitHubOAuthToken out;
+  out.access_token = parsed["access_token"].get<std::string>();
+  out.refresh_token =
+      (parsed.contains("refresh_token") && parsed["refresh_token"].is_string())
+          ? parsed["refresh_token"].get<std::string>()
+          : refresh_token;
+  if (parsed.contains("expires_in") && parsed["expires_in"].is_number_integer()) {
+    out.expires_in = parsed["expires_in"].get<int64_t>();
+  }
+  return out;
+}
+
+std::optional<std::string> GitHubClient::fetch_authenticated_login(
+    const std::string& user_access_token) {
+  if (user_access_token.empty()) {
+    return std::nullopt;
+  }
+  std::multimap<std::string, std::string> headers = {
+      {"Authorization", "Bearer " + user_access_token},
+      {"Accept", "application/vnd.github+json"},
+      {"X-GitHub-Api-Version", kGitHubApiVersion},
+      {"User-Agent", kUserAgent},
+  };
+  GitHubHttpResult res = request_raw("https://api.github.com/user", dpp::m_get, "", headers);
+  if (!res.is_success()) {
+    return std::nullopt;
+  }
+  auto parsed = json::parse(res.body, nullptr, false);
+  if (parsed.is_discarded() || !parsed.contains("login") || !parsed["login"].is_string()) {
+    return std::nullopt;
+  }
+  return parsed["login"].get<std::string>();
 }
 
 bool GitHubClient::user_has_repo_write_access(const std::string& user_access_token,

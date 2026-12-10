@@ -160,7 +160,30 @@ SyncedMessage read_message(const Statement& st) {
   }
   m.is_starter = st.col_int(4) != 0;
   m.content_hash = st.col_text(5);
+  m.author_discord_id = st.col_uint64(6);
+  m.posted_via_user_oauth = st.col_int(7) != 0;
+  m.author_username = st.col_text(8);
+  m.author_avatar_url = st.col_text(9);
   return m;
+}
+
+void ensure_column_exists(sqlite3* db,
+                          const char* table_name,
+                          const char* column_name,
+                          const char* alter_sql) {
+  std::string pragma = std::string("PRAGMA table_info(") + table_name + ");";
+  Statement st(db, pragma.c_str());
+  while (st.step_row()) {
+    if (st.col_text(1) == column_name) {
+      return;
+    }
+  }
+  char* err_msg = nullptr;
+  if (sqlite3_exec(db, alter_sql, nullptr, nullptr, &err_msg) != SQLITE_OK) {
+    std::string msg = err_msg ? err_msg : "unknown SQLite error";
+    sqlite3_free(err_msg);
+    throw std::runtime_error("SQLite alter failed: " + msg);
+  }
 }
 
 }  // namespace
@@ -268,6 +291,10 @@ void SqliteSyncDatabase::initialize() {
       webhook_id INTEGER,
       is_starter INTEGER NOT NULL DEFAULT 0,
       content_hash TEXT NOT NULL,
+      author_discord_id INTEGER NOT NULL DEFAULT 0,
+      posted_via_user_oauth INTEGER NOT NULL DEFAULT 0,
+      author_username TEXT NOT NULL DEFAULT '',
+      author_avatar_url TEXT NOT NULL DEFAULT '',
       FOREIGN KEY (thread_id) REFERENCES synced_threads(thread_id) ON DELETE CASCADE
     );
     CREATE INDEX IF NOT EXISTS idx_synced_messages_gh ON synced_messages(github_comment_id);
@@ -283,12 +310,22 @@ void SqliteSyncDatabase::initialize() {
 
     CREATE TABLE IF NOT EXISTS pending_verifications (
       nonce TEXT PRIMARY KEY,
+      purpose TEXT NOT NULL DEFAULT 'bind',
       guild_id INTEGER NOT NULL,
       discord_user_id INTEGER NOT NULL,
       repo_full_name TEXT NOT NULL,
       issues_channel_id INTEGER,
       prs_channel_id INTEGER,
       expires_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS linked_github_users (
+      discord_user_id INTEGER PRIMARY KEY,
+      github_login TEXT NOT NULL,
+      access_token TEXT NOT NULL,
+      refresh_token TEXT NOT NULL DEFAULT '',
+      expires_at INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS outbox_jobs (
@@ -306,20 +343,24 @@ void SqliteSyncDatabase::initialize() {
     CREATE INDEX IF NOT EXISTS idx_outbox_ordering ON outbox_jobs(ordering_key, id);
   )sql");
 
-  // Migrate existing databases to track creator_discord_id on synced_threads.
-  bool has_creator_col = false;
-  {
-    Statement col_st(db_, "PRAGMA table_info(synced_threads);");
-    while (col_st.step_row()) {
-      if (col_st.col_text(1) == "creator_discord_id") {
-        has_creator_col = true;
-        break;
-      }
-    }
-  }
-  if (!has_creator_col) {
-    exec_sql("ALTER TABLE synced_threads ADD COLUMN creator_discord_id INTEGER NOT NULL DEFAULT 0;");
-  }
+  ensure_column_exists(
+      db_, "synced_threads", "creator_discord_id",
+      "ALTER TABLE synced_threads ADD COLUMN creator_discord_id INTEGER NOT NULL DEFAULT 0;");
+  ensure_column_exists(
+      db_, "synced_messages", "author_discord_id",
+      "ALTER TABLE synced_messages ADD COLUMN author_discord_id INTEGER NOT NULL DEFAULT 0;");
+  ensure_column_exists(
+      db_, "synced_messages", "posted_via_user_oauth",
+      "ALTER TABLE synced_messages ADD COLUMN posted_via_user_oauth INTEGER NOT NULL DEFAULT 0;");
+  ensure_column_exists(
+      db_, "synced_messages", "author_username",
+      "ALTER TABLE synced_messages ADD COLUMN author_username TEXT NOT NULL DEFAULT '';");
+  ensure_column_exists(
+      db_, "synced_messages", "author_avatar_url",
+      "ALTER TABLE synced_messages ADD COLUMN author_avatar_url TEXT NOT NULL DEFAULT '';");
+  ensure_column_exists(
+      db_, "pending_verifications", "purpose",
+      "ALTER TABLE pending_verifications ADD COLUMN purpose TEXT NOT NULL DEFAULT 'bind';");
 }
 
 void SqliteSyncDatabase::shutdown() {
@@ -408,12 +449,28 @@ void SqliteSyncDatabase::insert(const SyncedThread& thread) {
 void SqliteSyncDatabase::insert(const SyncedMessage& message) {
   std::lock_guard<std::mutex> lock(mtx_);
   Statement st(db_, R"sql(
-    INSERT INTO synced_messages (discord_message_id, thread_id, github_comment_id, webhook_id, is_starter, content_hash)
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+    INSERT INTO synced_messages (
+      discord_message_id, thread_id, github_comment_id, webhook_id, is_starter, content_hash,
+      author_discord_id, posted_via_user_oauth, author_username, author_avatar_url
+    )
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
     ON CONFLICT(discord_message_id) DO UPDATE SET
       github_comment_id = COALESCE(excluded.github_comment_id, synced_messages.github_comment_id),
       webhook_id = COALESCE(excluded.webhook_id, synced_messages.webhook_id),
-      content_hash = excluded.content_hash;
+      content_hash = excluded.content_hash,
+      author_discord_id = CASE
+        WHEN synced_messages.author_discord_id != 0 THEN synced_messages.author_discord_id
+        ELSE excluded.author_discord_id
+      END,
+      posted_via_user_oauth = excluded.posted_via_user_oauth,
+      author_username = CASE
+        WHEN excluded.author_username != '' THEN excluded.author_username
+        ELSE synced_messages.author_username
+      END,
+      author_avatar_url = CASE
+        WHEN excluded.author_avatar_url != '' THEN excluded.author_avatar_url
+        ELSE synced_messages.author_avatar_url
+      END;
   )sql");
   st.bind_uint64(1, message.discord_message_id);
   st.bind_uint64(2, message.thread_id);
@@ -429,6 +486,10 @@ void SqliteSyncDatabase::insert(const SyncedMessage& message) {
   }
   st.bind_int(5, message.is_starter ? 1 : 0);
   st.bind_text(6, message.content_hash);
+  st.bind_uint64(7, message.author_discord_id);
+  st.bind_int(8, message.posted_via_user_oauth ? 1 : 0);
+  st.bind_text(9, message.author_username);
+  st.bind_text(10, message.author_avatar_url);
   st.step_done();
 }
 
@@ -484,8 +545,10 @@ void SqliteSyncDatabase::update(const SyncedMessage& message) {
   std::lock_guard<std::mutex> lock(mtx_);
   Statement st(db_, R"sql(
     UPDATE synced_messages
-    SET github_comment_id = ?1, webhook_id = ?2, content_hash = ?3
-    WHERE discord_message_id = ?4;
+    SET github_comment_id = ?1, webhook_id = ?2, content_hash = ?3,
+        author_discord_id = ?4, posted_via_user_oauth = ?5,
+        author_username = ?6, author_avatar_url = ?7
+    WHERE discord_message_id = ?8;
   )sql");
   if (message.github_comment_id.has_value()) {
     st.bind_int64(1, *message.github_comment_id);
@@ -498,7 +561,11 @@ void SqliteSyncDatabase::update(const SyncedMessage& message) {
     st.bind_null(2);
   }
   st.bind_text(3, message.content_hash);
-  st.bind_uint64(4, message.discord_message_id);
+  st.bind_uint64(4, message.author_discord_id);
+  st.bind_int(5, message.posted_via_user_oauth ? 1 : 0);
+  st.bind_text(6, message.author_username);
+  st.bind_text(7, message.author_avatar_url);
+  st.bind_uint64(8, message.discord_message_id);
   st.step_done();
 }
 
@@ -724,7 +791,8 @@ std::optional<SyncedMessage> SqliteSyncDatabase::find_message_by_discord_id(
     uint64_t discord_msg_id) {
   std::lock_guard<std::mutex> lock(mtx_);
   Statement st(db_, R"sql(
-    SELECT discord_message_id, thread_id, github_comment_id, webhook_id, is_starter, content_hash
+    SELECT discord_message_id, thread_id, github_comment_id, webhook_id, is_starter, content_hash,
+           author_discord_id, posted_via_user_oauth, author_username, author_avatar_url
     FROM synced_messages
     WHERE discord_message_id = ?1;
   )sql");
@@ -739,7 +807,8 @@ std::optional<SyncedMessage> SqliteSyncDatabase::find_message_by_github_id(
     uint64_t thread_id, int64_t github_comment_id) {
   std::lock_guard<std::mutex> lock(mtx_);
   Statement st(db_, R"sql(
-    SELECT discord_message_id, thread_id, github_comment_id, webhook_id, is_starter, content_hash
+    SELECT discord_message_id, thread_id, github_comment_id, webhook_id, is_starter, content_hash,
+           author_discord_id, posted_via_user_oauth, author_username, author_avatar_url
     FROM synced_messages
     WHERE thread_id = ?1 AND github_comment_id = ?2;
   )sql");
@@ -755,7 +824,8 @@ std::vector<SyncedMessage> SqliteSyncDatabase::find_messages_by_github_id(
     int64_t github_comment_id) {
   std::lock_guard<std::mutex> lock(mtx_);
   Statement st(db_, R"sql(
-    SELECT discord_message_id, thread_id, github_comment_id, webhook_id, is_starter, content_hash
+    SELECT discord_message_id, thread_id, github_comment_id, webhook_id, is_starter, content_hash,
+           author_discord_id, posted_via_user_oauth, author_username, author_avatar_url
     FROM synced_messages
     WHERE github_comment_id = ?1;
   )sql");
@@ -770,7 +840,8 @@ std::vector<SyncedMessage> SqliteSyncDatabase::find_messages_by_github_id(
 std::optional<SyncedMessage> SqliteSyncDatabase::find_starter_message(uint64_t thread_id) {
   std::lock_guard<std::mutex> lock(mtx_);
   Statement st(db_, R"sql(
-    SELECT discord_message_id, thread_id, github_comment_id, webhook_id, is_starter, content_hash
+    SELECT discord_message_id, thread_id, github_comment_id, webhook_id, is_starter, content_hash,
+           author_discord_id, posted_via_user_oauth, author_username, author_avatar_url
     FROM synced_messages
     WHERE thread_id = ?1 AND is_starter = 1
     LIMIT 1;
@@ -855,24 +926,25 @@ void SqliteSyncDatabase::save_pending_verification(const PendingVerification& pe
   std::lock_guard<std::mutex> lock(mtx_);
   Statement st(db_, R"sql(
     INSERT OR REPLACE INTO pending_verifications
-      (nonce, guild_id, discord_user_id, repo_full_name, issues_channel_id, prs_channel_id, expires_at)
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);
+      (nonce, purpose, guild_id, discord_user_id, repo_full_name, issues_channel_id, prs_channel_id, expires_at)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);
   )sql");
   st.bind_text(1, pending.nonce);
-  st.bind_uint64(2, pending.guild_id);
-  st.bind_uint64(3, pending.discord_user_id);
-  st.bind_text(4, pending.repo_full_name);
+  st.bind_text(2, pending.purpose.empty() ? "bind" : pending.purpose);
+  st.bind_uint64(3, pending.guild_id);
+  st.bind_uint64(4, pending.discord_user_id);
+  st.bind_text(5, pending.repo_full_name);
   if (pending.issues_channel_id.has_value()) {
-    st.bind_uint64(5, *pending.issues_channel_id);
-  } else {
-    st.bind_null(5);
-  }
-  if (pending.prs_channel_id.has_value()) {
-    st.bind_uint64(6, *pending.prs_channel_id);
+    st.bind_uint64(6, *pending.issues_channel_id);
   } else {
     st.bind_null(6);
   }
-  st.bind_int64(7, pending.expires_at);
+  if (pending.prs_channel_id.has_value()) {
+    st.bind_uint64(7, *pending.prs_channel_id);
+  } else {
+    st.bind_null(7);
+  }
+  st.bind_int64(8, pending.expires_at);
   st.step_done();
 }
 
@@ -886,7 +958,7 @@ std::optional<PendingVerification> SqliteSyncDatabase::consume_pending_verificat
     purge.step_done();
 
     Statement sel(db_, R"sql(
-      SELECT nonce, guild_id, discord_user_id, repo_full_name, issues_channel_id, prs_channel_id, expires_at
+      SELECT nonce, purpose, guild_id, discord_user_id, repo_full_name, issues_channel_id, prs_channel_id, expires_at
       FROM pending_verifications
       WHERE nonce = ?1;
     )sql");
@@ -896,16 +968,17 @@ std::optional<PendingVerification> SqliteSyncDatabase::consume_pending_verificat
     if (sel.step_row()) {
       PendingVerification pv;
       pv.nonce = sel.col_text(0);
-      pv.guild_id = sel.col_uint64(1);
-      pv.discord_user_id = sel.col_uint64(2);
-      pv.repo_full_name = sel.col_text(3);
-      if (!sel.col_is_null(4)) {
-        pv.issues_channel_id = sel.col_uint64(4);
-      }
+      pv.purpose = sel.col_text(1);
+      pv.guild_id = sel.col_uint64(2);
+      pv.discord_user_id = sel.col_uint64(3);
+      pv.repo_full_name = sel.col_text(4);
       if (!sel.col_is_null(5)) {
-        pv.prs_channel_id = sel.col_uint64(5);
+        pv.issues_channel_id = sel.col_uint64(5);
       }
-      pv.expires_at = sel.col_int64(6);
+      if (!sel.col_is_null(6)) {
+        pv.prs_channel_id = sel.col_uint64(6);
+      }
+      pv.expires_at = sel.col_int64(7);
       found = std::move(pv);
     }
 
@@ -921,6 +994,59 @@ std::optional<PendingVerification> SqliteSyncDatabase::consume_pending_verificat
     sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
     throw;
   }
+}
+
+void SqliteSyncDatabase::upsert_linked_user(const LinkedGitHubUser& user) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  const int64_t now = current_epoch_seconds();
+  Statement st(db_, R"sql(
+    INSERT INTO linked_github_users (discord_user_id, github_login, access_token, refresh_token, expires_at, updated_at)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+    ON CONFLICT(discord_user_id) DO UPDATE SET
+      github_login = excluded.github_login,
+      access_token = excluded.access_token,
+      refresh_token = CASE
+        WHEN excluded.refresh_token != '' THEN excluded.refresh_token
+        ELSE linked_github_users.refresh_token
+      END,
+      expires_at = excluded.expires_at,
+      updated_at = excluded.updated_at;
+  )sql");
+  st.bind_uint64(1, user.discord_user_id);
+  st.bind_text(2, user.github_login);
+  st.bind_text(3, user.access_token);
+  st.bind_text(4, user.refresh_token);
+  st.bind_int64(5, user.expires_at);
+  st.bind_int64(6, user.updated_at > 0 ? user.updated_at : now);
+  st.step_done();
+}
+
+std::optional<LinkedGitHubUser> SqliteSyncDatabase::find_linked_user(uint64_t discord_user_id) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  Statement st(db_, R"sql(
+    SELECT discord_user_id, github_login, access_token, refresh_token, expires_at, updated_at
+    FROM linked_github_users
+    WHERE discord_user_id = ?1;
+  )sql");
+  st.bind_uint64(1, discord_user_id);
+  if (st.step_row()) {
+    LinkedGitHubUser u;
+    u.discord_user_id = st.col_uint64(0);
+    u.github_login = st.col_text(1);
+    u.access_token = st.col_text(2);
+    u.refresh_token = st.col_text(3);
+    u.expires_at = st.col_int64(4);
+    u.updated_at = st.col_int64(5);
+    return u;
+  }
+  return std::nullopt;
+}
+
+void SqliteSyncDatabase::delete_linked_user(uint64_t discord_user_id) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  Statement st(db_, "DELETE FROM linked_github_users WHERE discord_user_id = ?1;");
+  st.bind_uint64(1, discord_user_id);
+  st.step_done();
 }
 
 void SqliteSyncDatabase::delete_thread(uint64_t thread_id) {

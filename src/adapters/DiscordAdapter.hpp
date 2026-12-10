@@ -40,6 +40,7 @@ struct DiscordMessageEvent {
   uint64_t guild_id = 0;
   uint64_t author_id = 0;
   std::string author_username;
+  std::string author_avatar_url;
   bool is_bot = false;
   std::optional<uint64_t> webhook_id;
   std::string content;

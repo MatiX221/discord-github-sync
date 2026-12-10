@@ -83,6 +83,10 @@ public:
   virtual std::optional<PendingVerification> consume_pending_verification(
       const std::string& nonce, int64_t now_epoch_sec) = 0;
 
+  virtual void upsert_linked_user(const LinkedGitHubUser& user) = 0;
+  virtual std::optional<LinkedGitHubUser> find_linked_user(uint64_t discord_user_id) = 0;
+  virtual void delete_linked_user(uint64_t discord_user_id) = 0;
+
   // Deletions & atomic queue operations
   virtual void delete_thread(uint64_t thread_id) = 0;
   virtual void delete_message(uint64_t discord_msg_id) = 0;

@@ -251,6 +251,80 @@ bool has_thread_control_permission(const dpp::slashcommand_t& event, const Synce
   }
 }
 
+std::string sanitize_img_url(std::string_view url) {
+  std::string out;
+  out.reserve(url.size());
+  for (char c : url) {
+    if (c == '"' || c == '\'' || c == '<' || c == '>' ||
+        std::isspace(static_cast<unsigned char>(c))) {
+      continue;
+    }
+    out.push_back(c);
+  }
+  return out;
+}
+
+std::string format_discord_fallback_body(const std::string& translated,
+                                         const std::string& username,
+                                         const std::string& avatar_url,
+                                         bool is_issue) {
+  const std::string safe_avatar = sanitize_img_url(avatar_url);
+  std::string badge;
+  if (!safe_avatar.empty()) {
+    badge = "<img src=\"" + safe_avatar + "\" width=\"20\" height=\"20\" align=\"absmiddle\" /> ";
+  }
+  if (is_issue) {
+    std::string body = translated;
+    if (!body.empty()) {
+      body += "\n\n";
+    }
+    body += "---\n*Opened via Discord by " + badge + "**" + username + "***";
+    return body;
+  }
+  return badge + "**" + username + "** on Discord:\n\n" + translated;
+}
+
+bool should_fallback_user_oauth(int http_status) noexcept {
+  return http_status == 401 || http_status == 403 || http_status == 404 || http_status == 422;
+}
+
+class InflightCounterGuard {
+public:
+  InflightCounterGuard(std::mutex& mtx,
+                       std::condition_variable& cv,
+                       std::unordered_map<std::string, int>& map,
+                       std::string key)
+      : mtx_(mtx), cv_(cv), map_(map), key_(std::move(key)) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    ++map_[key_];
+  }
+
+  ~InflightCounterGuard() { release(); }
+
+  InflightCounterGuard(const InflightCounterGuard&) = delete;
+  InflightCounterGuard& operator=(const InflightCounterGuard&) = delete;
+
+  void release() {
+    if (!active_) return;
+    active_ = false;
+    {
+      std::lock_guard<std::mutex> lock(mtx_);
+      auto it = map_.find(key_);
+      if (it != map_.end() && --(it->second) <= 0) {
+        map_.erase(it);
+      }
+    }
+    cv_.notify_all();
+  }
+
+private:
+  std::mutex& mtx_;
+  std::condition_variable& cv_;
+  std::unordered_map<std::string, int>& map_;
+  std::string key_;
+  bool active_ = true;
+};
+
 JobExecutionResult map_github_failure(const GitHubHttpResult& res,
                                       HybridAuthProvider& auth,
                                       std::optional<int64_t> installation_id) {
@@ -396,11 +470,19 @@ void SyncCoordinator::on_ready(const dpp::ready_t& /*event*/) {
                       .set_min_value(int64_t{1})
                       .set_max_value(int64_t{100}));
 
+  dpp::slashcommand link_cmd("link", "Link your GitHub account for native GitHub attribution", app_id);
+  link_cmd.add_option(
+      dpp::command_option(dpp::co_string, "action", "Link action (defaults to connect)", false)
+          .add_choice(dpp::command_option_choice("Connect / Relink GitHub", std::string("connect")))
+          .add_choice(dpp::command_option_choice("Status", std::string("status")))
+          .add_choice(dpp::command_option_choice("Unlink", std::string("unlink"))));
+
   dpp::slashcommand help_cmd("help", "Show bot commands and setup instructions", app_id);
   help_cmd.add_option(
       dpp::command_option(dpp::co_string, "command", "Specific command to inspect", false)
           .add_choice(dpp::command_option_choice("bind", std::string("bind")))
           .add_choice(dpp::command_option_choice("unbind", std::string("unbind")))
+          .add_choice(dpp::command_option_choice("link", std::string("link")))
           .add_choice(dpp::command_option_choice("create", std::string("create")))
           .add_choice(dpp::command_option_choice("mark", std::string("mark")))
           .add_choice(dpp::command_option_choice("close", std::string("close")))
@@ -408,8 +490,8 @@ void SyncCoordinator::on_ready(const dpp::ready_t& /*event*/) {
           .add_choice(dpp::command_option_choice("status", std::string("status")))
           .add_choice(dpp::command_option_choice("import", std::string("import"))));
 
-  discord_adapter_.register_global_commands({bind_cmd, unbind_cmd, create_cmd, mark_cmd, close_cmd,
-                                             reopen_cmd, status_cmd, import_cmd, help_cmd});
+  discord_adapter_.register_global_commands({bind_cmd, unbind_cmd, link_cmd, create_cmd, mark_cmd,
+                                             close_cmd, reopen_cmd, status_cmd, import_cmd, help_cmd});
 }
 
 void SyncCoordinator::on_slash_command(const dpp::slashcommand_t& event) {
@@ -418,6 +500,8 @@ void SyncCoordinator::on_slash_command(const dpp::slashcommand_t& event) {
     handle_bind_command(event);
   } else if (cmd == "unbind") {
     handle_unbind_command(event);
+  } else if (cmd == "link") {
+    handle_link_command(event);
   } else if (cmd == "create") {
     handle_create_command(event);
   } else if (cmd == "mark") {
@@ -741,17 +825,37 @@ std::pair<bool, std::string> SyncCoordinator::handle_oauth_callback(const std::s
   const int64_t now = current_epoch_seconds();
   auto pv = db_.consume_pending_verification(state, now);
   if (!pv.has_value() || pv->expires_at < now) {
-    return {false, "This verification link is invalid or has expired. Run /bind again in Discord."};
+    return {false,
+            "This verification link is invalid or has expired. Run the command again in Discord."};
   }
 
   const std::string redirect_uri = config_.public_base_url + "/oauth/callback";
-  auto user_token = github_client_.exchange_oauth_code(
+  auto oauth_tok = github_client_.exchange_oauth_code_full(
       config_.github_client_id, config_.github_client_secret, code, redirect_uri);
-  if (!user_token.has_value()) {
+  if (!oauth_tok.has_value()) {
     return {false, "Failed to exchange GitHub OAuth code."};
   }
 
-  if (!github_client_.user_has_repo_write_access(*user_token, pv->repo_full_name)) {
+  if (pv->purpose == "link") {
+    auto login = github_client_.fetch_authenticated_login(oauth_tok->access_token);
+    if (!login.has_value() || login->empty()) {
+      return {false, "Could not fetch your GitHub profile login."};
+    }
+
+    LinkedGitHubUser linked;
+    linked.discord_user_id = pv->discord_user_id;
+    linked.github_login = *login;
+    linked.access_token = oauth_tok->access_token;
+    linked.refresh_token = oauth_tok->refresh_token;
+    linked.expires_at = (oauth_tok->expires_in > 0) ? (now + oauth_tok->expires_in) : 0;
+    linked.updated_at = now;
+    db_.upsert_linked_user(linked);
+
+    return {true, "Linked your Discord account to GitHub user @" + *login +
+                      ". Your issues and comments will now post under your GitHub profile."};
+  }
+
+  if (!github_client_.user_has_repo_write_access(oauth_tok->access_token, pv->repo_full_name)) {
     return {false, "Your GitHub account does not have write/maintain/admin access to " +
                        pv->repo_full_name + "."};
   }
@@ -779,6 +883,62 @@ std::pair<bool, std::string> SyncCoordinator::handle_oauth_callback(const std::s
   }
 
   return {true, "Verified and bound " + pv->repo_full_name + " to your Discord server."};
+}
+
+void SyncCoordinator::handle_link_command(const dpp::slashcommand_t& event) {
+  const uint64_t user_id = static_cast<uint64_t>(event.command.get_issuing_user().id);
+  const std::string action = get_opt_string(event, "action").value_or("connect");
+
+  if (action == "status") {
+    if (auto linked = db_.find_linked_user(user_id)) {
+      event.reply(dpp::message("Your Discord account is linked to GitHub user **`@" +
+                               linked->github_login + "`**.")
+                      .set_flags(dpp::m_ephemeral));
+    } else {
+      event.reply(
+          dpp::message("Your Discord account is not linked to GitHub. Run `/link` to connect it.")
+              .set_flags(dpp::m_ephemeral));
+    }
+    return;
+  }
+
+  if (action == "unlink") {
+    db_.delete_linked_user(user_id);
+    event.reply(
+        dpp::message(
+            "Unlinked your GitHub account. Future messages will post via the bot with your Discord name & avatar.")
+            .set_flags(dpp::m_ephemeral));
+    return;
+  }
+
+  if (!config_.has_github_app()) {
+    event.reply(
+        dpp::message(
+            "GitHub OAuth linking requires GitHub App OAuth credentials (`GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `PUBLIC_BASE_URL`) on this bot instance. Without linking, messages post with your Discord avatar and name.")
+            .set_flags(dpp::m_ephemeral));
+    return;
+  }
+
+  PendingVerification pv;
+  pv.nonce = generate_random_nonce_hex();
+  pv.purpose = "link";
+  pv.guild_id = static_cast<uint64_t>(event.command.guild_id);
+  pv.discord_user_id = user_id;
+  pv.repo_full_name = "";
+  pv.expires_at = current_epoch_seconds() + kVerificationTtlSeconds;
+  db_.save_pending_verification(pv);
+
+  const std::string redirect_uri = config_.public_base_url + "/oauth/callback";
+  const std::string auth_url = "https://github.com/login/oauth/authorize?client_id=" +
+                               url_encode(config_.github_client_id) + "&redirect_uri=" +
+                               url_encode(redirect_uri) + "&state=" + url_encode(pv.nonce);
+
+  event.reply(
+      dpp::message(
+          "Connect your GitHub account so synced issues & comments appear under your real GitHub profile:\n[Link GitHub Account](" +
+          auth_url +
+          ")\n*This private link expires in 10 minutes. Run `/link action:Unlink` anytime to disconnect.*")
+          .set_flags(dpp::m_ephemeral));
 }
 
 void SyncCoordinator::handle_unbind_command(const dpp::slashcommand_t& event) {
@@ -850,47 +1010,44 @@ void SyncCoordinator::handle_create_command(const dpp::slashcommand_t& event) {
   md_ctx.resolve_role_name = [this](uint64_t id) { return discord_adapter_.resolve_role_name(id); };
 
   const std::string translated_body = MarkdownTranslator::discord_to_github(raw_body, md_ctx);
-  const std::string gh_body =
-      (translated_body.empty() ? "" : translated_body + "\n\n") +
-      "---\n*Opened via Discord by **" + author.username + "***";
+  const std::string avatar_url = author.get_avatar_url();
+  const std::string fallback_body =
+      format_discord_fallback_body(translated_body, author.username, avatar_url, true);
 
   std::vector<std::string> labels;
   if (init_status.has_value()) {
     labels.push_back(*init_status);
   }
 
-  struct InflightGuard {
-    std::mutex& mtx;
-    std::condition_variable& cv;
-    std::unordered_map<std::string, int>& map;
-    const std::string& repo_key;
-    bool active = true;
-
-    ~InflightGuard() { release(); }
-    void release() {
-      if (!active) return;
-      active = false;
-      {
-        std::lock_guard<std::mutex> lock(mtx);
-        auto it = map.find(repo_key);
-        if (it != map.end() && --(it->second) <= 0) {
-          map.erase(it);
-        }
-      }
-      cv.notify_all();
-    }
-  };
-
-  {
-    std::lock_guard<std::mutex> lock(pending_mtx_);
-    ++inflight_repo_creates_[repo];
-  }
-  InflightGuard guard{pending_mtx_, inflight_cv_, inflight_repo_creates_, repo};
+  InflightCounterGuard guard{pending_mtx_, inflight_cv_, inflight_repo_creates_, repo};
 
   const auto [mode, inst_id] = resolve_repo_auth(guild_id, repo);
   GitHubIssueCreateResult gh_res;
+  bool posted_via_oauth = false;
+  std::string actual_gh_body = fallback_body;
+
   try {
-    gh_res = github_client_.create_issue(repo, title, gh_body, labels, mode, inst_id);
+    if (auto user_tok = resolve_linked_user_token(user_id)) {
+      const std::string oauth_body =
+          translated_body.empty() ? "*No description provided.*" : translated_body;
+      gh_res = github_client_.create_issue(repo, title, oauth_body, labels, mode, inst_id,
+                                           *user_tok);
+      if (!gh_res.http.is_success() && gh_res.http.status == 401) {
+        if (auto refreshed = resolve_linked_user_token(user_id, true)) {
+          gh_res = github_client_.create_issue(repo, title, oauth_body, labels, mode, inst_id,
+                                               *refreshed);
+        }
+      }
+      if (gh_res.http.is_success() && gh_res.issue_number > 0) {
+        posted_via_oauth = true;
+        actual_gh_body = oauth_body;
+      }
+    }
+
+    if (!posted_via_oauth && (gh_res.http.status == 0 || should_fallback_user_oauth(gh_res.http.status))) {
+      gh_res = github_client_.create_issue(repo, title, fallback_body, labels, mode, inst_id);
+      actual_gh_body = fallback_body;
+    }
   } catch (const std::exception& ex) {
     event.edit_original_response(dpp::message(std::string("Failed to create issue: ") + ex.what()));
     return;
@@ -947,7 +1104,11 @@ void SyncCoordinator::handle_create_command(const dpp::slashcommand_t& event) {
     starter.discord_message_id = dc_res.starter_message_id;
     starter.thread_id = dc_res.thread_id;
     starter.is_starter = true;
-    starter.content_hash = MarkdownTranslator::content_hash(gh_body);
+    starter.content_hash = MarkdownTranslator::content_hash(actual_gh_body);
+    starter.author_discord_id = user_id;
+    starter.posted_via_user_oauth = posted_via_oauth;
+    starter.author_username = author.username;
+    starter.author_avatar_url = avatar_url;
     db_.insert(starter);
   }
 
@@ -1082,6 +1243,7 @@ void SyncCoordinator::handle_mark_command(const dpp::slashcommand_t& event) {
         {"number", th.number},
         {"state", "closed"},
         {"state_reason", "duplicate"},
+        {"actor_discord_id", static_cast<uint64_t>(event.command.get_issuing_user().id)},
     };
     outbox_worker_.enqueue(discord_to_github_key(th.thread_id), TargetPlatform::GitHub,
                            OutboxAction::SetIssueState, close_gh_payload.dump());
@@ -1175,6 +1337,7 @@ void SyncCoordinator::handle_close_or_reopen_command(const dpp::slashcommand_t& 
       {"repo", thread_opt->repo_full_name},
       {"number", thread_opt->number},
       {"state", issue_state_to_string(target_state)},
+      {"actor_discord_id", static_cast<uint64_t>(event.command.get_issuing_user().id)},
   };
   if (reason.has_value()) {
     gh_payload["state_reason"] = *reason;
@@ -1334,6 +1497,7 @@ void SyncCoordinator::handle_help_command(const dpp::slashcommand_t& event) {
         "• `/import [repo] [state] [limit]` — Backfill existing Issues/PRs.\n"
         "• `/status` — View bound repos, routes, and outbox queue health.\n\n"
         "**Issue & Thread Commands**\n"
+        "• `/link [action]` — Connect your GitHub account so messages post under your real profile (or falls back to Discord name & avatar).\n"
         "• `/create title [body] [status] [repo]` — Open a new GitHub Issue and synced Forum thread.\n"
         "• `/mark status [target] [duplicate_of] [repo]` — Set `todo` / `in progress` / `in review` / `duplicate` (creator or `Manage Threads`).\n"
         "• `/close [reason]` — Close the linked Issue/PR and archive the thread (creator or `Manage Threads`).\n"
@@ -1353,6 +1517,8 @@ void SyncCoordinator::handle_help_command(const dpp::slashcommand_t& event) {
         "write access.";
   } else if (*cmd_filter == "unbind") {
     msg = "**/unbind** `[repo:<owner/repo>]` `[target:all|issues|prs]`\nRemoves routing for the repo (auto-selects repo if only 1 is bound).";
+  } else if (*cmd_filter == "link") {
+    msg = "**/link** `[action:connect|status|unlink]`\nLinks your Discord user to your GitHub account via OAuth so your synced issues and comments post as your real GitHub user (unlinked users post with their Discord avatar & name).";
   } else if (*cmd_filter == "create") {
     msg = "**/create** `title:<text>` `[body:<text>]` `[status:todo|in progress|in review]` `[repo:<owner/repo>]`\n"
           "Creates a new GitHub Issue and opens its synced Discord Forum thread.";
@@ -1457,8 +1623,8 @@ void SyncCoordinator::on_discord_message_create(const DiscordMessageEvent& event
     }
 
     const std::string translated = MarkdownTranslator::discord_to_github(event.content, md_ctx);
-    const std::string gh_body =
-        translated + "\n\n---\n*Opened via Discord by **" + event.author_username + "***";
+    const std::string fallback_body = format_discord_fallback_body(
+        translated, event.author_username, event.author_avatar_url, true);
     const auto forum_tags = discord_adapter_.get_forum_tags(pending->forum_channel_id);
     const auto labels = tag_mapper_.discord_tags_to_github_labels(
         pending->forum_channel_id, pending->applied_tags, forum_tags);
@@ -1472,12 +1638,16 @@ void SyncCoordinator::on_discord_message_create(const DiscordMessageEvent& event
         {"thread_id", event.channel_id},
         {"starter_message_id", event.message_id},
         {"creator_discord_id", creator_id},
+        {"author_discord_id", event.author_id},
+        {"author_username", event.author_username},
+        {"author_avatar_url", event.author_avatar_url},
         {"repo", pending->repo_full_name},
         {"title", pending->title},
-        {"body", gh_body},
+        {"translated_body", translated},
+        {"body", fallback_body},
         {"labels", labels},
         {"applied_tags_json", TagSyncMapper::serialize_tags_json(pending->applied_tags)},
-        {"content_hash", MarkdownTranslator::content_hash(gh_body)},
+        {"content_hash", MarkdownTranslator::content_hash(fallback_body)},
     };
     outbox_worker_.enqueue(discord_to_github_key(event.channel_id), TargetPlatform::GitHub,
                            OutboxAction::CreateIssue, payload.dump());
@@ -1498,23 +1668,31 @@ void SyncCoordinator::on_discord_message_create(const DiscordMessageEvent& event
   if (translated.empty()) {
     return;
   }
-  const std::string gh_comment =
-      "**" + event.author_username + "** on Discord:\n\n" + translated;
+  const std::string fallback_comment = format_discord_fallback_body(
+      translated, event.author_username, event.author_avatar_url, false);
 
   if (thread_opt.has_value()) {
     SyncedMessage rec;
     rec.discord_message_id = event.message_id;
     rec.thread_id = event.channel_id;
     rec.is_starter = false;
-    rec.content_hash = MarkdownTranslator::content_hash(gh_comment);
+    rec.content_hash = MarkdownTranslator::content_hash(fallback_comment);
+    rec.author_discord_id = event.author_id;
+    rec.posted_via_user_oauth = false;
+    rec.author_username = event.author_username;
+    rec.author_avatar_url = event.author_avatar_url;
     db_.insert(rec);
   }
 
   json payload = {
       {"thread_id", event.channel_id},
       {"discord_message_id", event.message_id},
-      {"body", gh_comment},
-      {"content_hash", MarkdownTranslator::content_hash(gh_comment)},
+      {"author_discord_id", event.author_id},
+      {"author_username", event.author_username},
+      {"author_avatar_url", event.author_avatar_url},
+      {"translated_body", translated},
+      {"body", fallback_comment},
+      {"content_hash", MarkdownTranslator::content_hash(fallback_comment)},
   };
   outbox_worker_.enqueue(discord_to_github_key(event.channel_id), TargetPlatform::GitHub,
                          OutboxAction::CreateComment, payload.dump());
@@ -1542,17 +1720,29 @@ void SyncCoordinator::on_discord_message_update(const DiscordMessageEvent& event
   md_ctx.attachments = event.attachments;
 
   const std::string translated = MarkdownTranslator::discord_to_github(event.content, md_ctx);
-  const std::string gh_text =
-      msg_opt->is_starter
-          ? (translated + "\n\n---\n*Opened via Discord by **" + event.author_username + "***")
-          : ("**" + event.author_username + "** on Discord:\n\n" + translated);
+  const std::string avatar =
+      !event.author_avatar_url.empty() ? event.author_avatar_url : msg_opt->author_avatar_url;
+  const std::string uname =
+      !event.author_username.empty() ? event.author_username : msg_opt->author_username;
+
+  std::string gh_text;
+  if (msg_opt->posted_via_user_oauth) {
+    gh_text = msg_opt->is_starter && translated.empty() ? "*No description provided.*" : translated;
+  } else {
+    gh_text = format_discord_fallback_body(translated, uname, avatar, msg_opt->is_starter);
+  }
   const std::string new_hash = MarkdownTranslator::content_hash(gh_text);
   if (new_hash == msg_opt->content_hash) {
     return;
   }
 
   msg_opt->content_hash = new_hash;
+  if (!avatar.empty()) msg_opt->author_avatar_url = avatar;
+  if (!uname.empty()) msg_opt->author_username = uname;
   db_.update(*msg_opt);
+
+  const uint64_t actor_id =
+      msg_opt->author_discord_id != 0 ? msg_opt->author_discord_id : event.author_id;
 
   if (msg_opt->is_starter) {
     json payload = {
@@ -1561,6 +1751,9 @@ void SyncCoordinator::on_discord_message_update(const DiscordMessageEvent& event
         {"number", thread_opt->number},
         {"body", gh_text},
     };
+    if (msg_opt->posted_via_user_oauth && actor_id != 0) {
+      payload["actor_discord_id"] = actor_id;
+    }
     outbox_worker_.enqueue(discord_to_github_key(thread_opt->thread_id), TargetPlatform::GitHub,
                            OutboxAction::EditIssueOrStarter, payload.dump());
   } else if (msg_opt->github_comment_id.has_value()) {
@@ -1570,6 +1763,9 @@ void SyncCoordinator::on_discord_message_update(const DiscordMessageEvent& event
         {"comment_id", *msg_opt->github_comment_id},
         {"body", gh_text},
     };
+    if (msg_opt->posted_via_user_oauth && actor_id != 0) {
+      payload["actor_discord_id"] = actor_id;
+    }
     outbox_worker_.enqueue(discord_to_github_key(thread_opt->thread_id), TargetPlatform::GitHub,
                            OutboxAction::EditComment, payload.dump());
   }
@@ -1589,6 +1785,9 @@ void SyncCoordinator::on_discord_message_delete(const DiscordMessageDeleteEvent&
         {"repo", thread_opt->repo_full_name},
         {"comment_id", *msg_opt->github_comment_id},
     };
+    if (msg_opt->posted_via_user_oauth && msg_opt->author_discord_id != 0) {
+      payload["actor_discord_id"] = msg_opt->author_discord_id;
+    }
     outbox_worker_.enqueue(discord_to_github_key(thread_opt->thread_id), TargetPlatform::GitHub,
                            OutboxAction::DeleteComment, payload.dump());
   }
@@ -1965,6 +2164,14 @@ void SyncCoordinator::handle_issue_deleted(const IssueDeletedEvent& ev) {
 }
 
 void SyncCoordinator::handle_comment_created(const CommentCreatedEvent& ev) {
+  const std::string inflight_key = ev.repo_full_name + "#" + std::to_string(ev.number);
+  {
+    std::unique_lock<std::mutex> lock(pending_mtx_);
+    inflight_cv_.wait_for(lock, std::chrono::seconds(10), [&]() {
+      auto it = inflight_repo_comments_.find(inflight_key);
+      return it == inflight_repo_comments_.end() || it->second <= 0;
+    });
+  }
   if (!db_.find_messages_by_github_id(ev.comment_id).empty()) {
     return;
   }
@@ -2103,6 +2310,41 @@ std::pair<std::optional<AuthMode>, std::optional<int64_t>> SyncCoordinator::reso
   return {std::nullopt, db_.find_installation_id(repo_full_name)};
 }
 
+std::optional<std::string> SyncCoordinator::resolve_linked_user_token(uint64_t discord_user_id,
+                                                                      bool force_refresh) {
+  if (discord_user_id == 0) {
+    return std::nullopt;
+  }
+  auto linked_opt = db_.find_linked_user(discord_user_id);
+  if (!linked_opt.has_value() || linked_opt->access_token.empty()) {
+    return std::nullopt;
+  }
+
+  const int64_t now = current_epoch_seconds();
+  const bool needs_refresh =
+      force_refresh || (linked_opt->expires_at > 0 && now + 60 >= linked_opt->expires_at);
+  if (!needs_refresh) {
+    return linked_opt->access_token;
+  }
+
+  if (linked_opt->refresh_token.empty() || !config_.has_github_app()) {
+    return std::nullopt;
+  }
+
+  auto refreshed = github_client_.refresh_oauth_token(
+      config_.github_client_id, config_.github_client_secret, linked_opt->refresh_token);
+  if (!refreshed.has_value() || refreshed->access_token.empty()) {
+    return std::nullopt;
+  }
+
+  linked_opt->access_token = refreshed->access_token;
+  linked_opt->refresh_token = refreshed->refresh_token;
+  linked_opt->expires_at = (refreshed->expires_in > 0) ? (now + refreshed->expires_in) : 0;
+  linked_opt->updated_at = now;
+  db_.upsert_linked_user(*linked_opt);
+  return linked_opt->access_token;
+}
+
 JobExecutionResult SyncCoordinator::execute_outbox_job(const OutboxJob& job) {
   switch (job.action) {
     case OutboxAction::CreateIssue:
@@ -2143,13 +2385,43 @@ JobExecutionResult SyncCoordinator::run_create_issue(const OutboxJob& job) {
   const uint64_t forum_id = p.value<uint64_t>("forum_channel_id", 0);
   const uint64_t thread_id = p.value<uint64_t>("thread_id", 0);
   const uint64_t starter_id = p.value<uint64_t>("starter_message_id", 0);
+  const uint64_t author_id = p.value<uint64_t>("author_discord_id", 0);
+  const std::string author_username = p.value("author_username", "");
+  const std::string author_avatar_url = p.value("author_avatar_url", "");
   const std::string repo = p.value("repo", "");
   const std::string title = p.value("title", "");
-  const std::string body = p.value("body", "");
+  const std::string fallback_body = p.value("body", "");
+  const std::string translated_body = p.value("translated_body", fallback_body);
   const std::vector<std::string> labels = p.value("labels", std::vector<std::string>{});
 
+  InflightCounterGuard guard{pending_mtx_, inflight_cv_, inflight_repo_creates_, repo};
   const auto [mode, inst_id] = resolve_repo_auth(guild_id, repo);
-  auto res = github_client_.create_issue(repo, title, body, labels, mode, inst_id);
+
+  GitHubIssueCreateResult res;
+  bool posted_via_oauth = false;
+  std::string actual_body = fallback_body;
+
+  if (auto user_tok = resolve_linked_user_token(author_id)) {
+    const std::string oauth_body =
+        translated_body.empty() ? "*No description provided.*" : translated_body;
+    res = github_client_.create_issue(repo, title, oauth_body, labels, mode, inst_id, *user_tok);
+    if (!res.http.is_success() && res.http.status == 401) {
+      if (auto refreshed = resolve_linked_user_token(author_id, true)) {
+        res = github_client_.create_issue(repo, title, oauth_body, labels, mode, inst_id,
+                                          *refreshed);
+      }
+    }
+    if (res.http.is_success()) {
+      posted_via_oauth = true;
+      actual_body = oauth_body;
+    }
+  }
+
+  if (!posted_via_oauth && (res.http.status == 0 || should_fallback_user_oauth(res.http.status))) {
+    res = github_client_.create_issue(repo, title, fallback_body, labels, mode, inst_id);
+    actual_body = fallback_body;
+  }
+
   if (!res.http.is_success()) {
     return map_github_failure(res.http, auth_provider_, inst_id);
   }
@@ -2171,7 +2443,11 @@ JobExecutionResult SyncCoordinator::run_create_issue(const OutboxJob& job) {
   starter.discord_message_id = starter_id;
   starter.thread_id = thread_id;
   starter.is_starter = true;
-  starter.content_hash = p.value("content_hash", "");
+  starter.content_hash = MarkdownTranslator::content_hash(actual_body);
+  starter.author_discord_id = author_id;
+  starter.posted_via_user_oauth = posted_via_oauth;
+  starter.author_username = author_username;
+  starter.author_avatar_url = author_avatar_url;
   db_.insert(starter);
 
   {
@@ -2187,15 +2463,46 @@ JobExecutionResult SyncCoordinator::run_create_comment(const OutboxJob& job) {
 
   const uint64_t thread_id = p.value<uint64_t>("thread_id", 0);
   const uint64_t discord_msg_id = p.value<uint64_t>("discord_message_id", 0);
-  const std::string body = p.value("body", "");
+  const uint64_t author_id = p.value<uint64_t>("author_discord_id", 0);
+  const std::string author_username = p.value("author_username", "");
+  const std::string author_avatar_url = p.value("author_avatar_url", "");
+  const std::string fallback_body = p.value("body", "");
+  const std::string translated_body = p.value("translated_body", fallback_body);
 
   auto th_opt = db_.find_thread_by_id(thread_id);
   if (!th_opt.has_value()) {
     return JobExecutionResult::permanent_error("Thread not linked to any GitHub issue");
   }
 
+  InflightCounterGuard guard{pending_mtx_, inflight_cv_, inflight_repo_comments_,
+                             th_opt->repo_full_name + "#" + std::to_string(th_opt->number)};
   const auto [mode, inst_id] = resolve_repo_auth(th_opt->guild_id, th_opt->repo_full_name);
-  auto res = github_client_.create_comment(th_opt->repo_full_name, th_opt->number, body, mode, inst_id);
+
+  GitHubCommentCreateResult res;
+  bool posted_via_oauth = false;
+  std::string actual_body = fallback_body;
+
+  if (auto user_tok = resolve_linked_user_token(author_id)) {
+    res = github_client_.create_comment(th_opt->repo_full_name, th_opt->number, translated_body,
+                                        mode, inst_id, *user_tok);
+    if (!res.http.is_success() && res.http.status == 401) {
+      if (auto refreshed = resolve_linked_user_token(author_id, true)) {
+        res = github_client_.create_comment(th_opt->repo_full_name, th_opt->number, translated_body,
+                                            mode, inst_id, *refreshed);
+      }
+    }
+    if (res.http.is_success()) {
+      posted_via_oauth = true;
+      actual_body = translated_body;
+    }
+  }
+
+  if (!posted_via_oauth && (res.http.status == 0 || should_fallback_user_oauth(res.http.status))) {
+    res = github_client_.create_comment(th_opt->repo_full_name, th_opt->number, fallback_body, mode,
+                                        inst_id);
+    actual_body = fallback_body;
+  }
+
   if (!res.http.is_success()) {
     return map_github_failure(res.http, auth_provider_, inst_id);
   }
@@ -2206,7 +2513,11 @@ JobExecutionResult SyncCoordinator::run_create_comment(const OutboxJob& job) {
     msg.thread_id = thread_id;
     msg.github_comment_id = res.comment_id;
     msg.is_starter = false;
-    msg.content_hash = p.value("content_hash", "");
+    msg.content_hash = MarkdownTranslator::content_hash(actual_body);
+    msg.author_discord_id = author_id;
+    msg.posted_via_user_oauth = posted_via_oauth;
+    msg.author_username = author_username;
+    msg.author_avatar_url = author_avatar_url;
     db_.insert(msg);
   }
   return JobExecutionResult::ok();
@@ -2217,6 +2528,7 @@ JobExecutionResult SyncCoordinator::run_edit_issue_or_starter(const OutboxJob& j
   if (p.is_discarded()) return JobExecutionResult::permanent_error("Invalid JSON");
 
   const uint64_t guild_id = p.value<uint64_t>("guild_id", 0);
+  const uint64_t actor_id = p.value<uint64_t>("actor_discord_id", 0);
   const std::string repo = p.value("repo", "");
   const int number = p.value("number", 0);
   std::optional<std::string> title;
@@ -2225,7 +2537,18 @@ JobExecutionResult SyncCoordinator::run_edit_issue_or_starter(const OutboxJob& j
   if (p.contains("body") && p["body"].is_string()) body = p["body"].get<std::string>();
 
   const auto [mode, inst_id] = resolve_repo_auth(guild_id, repo);
-  auto res = github_client_.edit_issue(repo, number, title, body, mode, inst_id);
+  GitHubHttpResult res;
+  if (auto user_tok = resolve_linked_user_token(actor_id)) {
+    res = github_client_.edit_issue(repo, number, title, body, mode, inst_id, *user_tok);
+    if (!res.is_success() && res.status == 401) {
+      if (auto refreshed = resolve_linked_user_token(actor_id, true)) {
+        res = github_client_.edit_issue(repo, number, title, body, mode, inst_id, *refreshed);
+      }
+    }
+  }
+  if (!res.is_success() && (res.status == 0 || should_fallback_user_oauth(res.status))) {
+    res = github_client_.edit_issue(repo, number, title, body, mode, inst_id);
+  }
   if (!res.is_success()) {
     return map_github_failure(res, auth_provider_, inst_id);
   }
@@ -2237,12 +2560,24 @@ JobExecutionResult SyncCoordinator::run_edit_comment(const OutboxJob& job) {
   if (p.is_discarded()) return JobExecutionResult::permanent_error("Invalid JSON");
 
   const uint64_t guild_id = p.value<uint64_t>("guild_id", 0);
+  const uint64_t actor_id = p.value<uint64_t>("actor_discord_id", 0);
   const std::string repo = p.value("repo", "");
   const int64_t comment_id = p.value<int64_t>("comment_id", 0);
   const std::string body = p.value("body", "");
 
   const auto [mode, inst_id] = resolve_repo_auth(guild_id, repo);
-  auto res = github_client_.edit_comment(repo, comment_id, body, mode, inst_id);
+  GitHubHttpResult res;
+  if (auto user_tok = resolve_linked_user_token(actor_id)) {
+    res = github_client_.edit_comment(repo, comment_id, body, mode, inst_id, *user_tok);
+    if (!res.is_success() && res.status == 401) {
+      if (auto refreshed = resolve_linked_user_token(actor_id, true)) {
+        res = github_client_.edit_comment(repo, comment_id, body, mode, inst_id, *refreshed);
+      }
+    }
+  }
+  if (!res.is_success() && (res.status == 0 || should_fallback_user_oauth(res.status))) {
+    res = github_client_.edit_comment(repo, comment_id, body, mode, inst_id);
+  }
   if (!res.is_success()) {
     return map_github_failure(res, auth_provider_, inst_id);
   }
@@ -2254,11 +2589,24 @@ JobExecutionResult SyncCoordinator::run_delete_comment(const OutboxJob& job) {
   if (p.is_discarded()) return JobExecutionResult::permanent_error("Invalid JSON");
 
   const uint64_t guild_id = p.value<uint64_t>("guild_id", 0);
+  const uint64_t actor_id = p.value<uint64_t>("actor_discord_id", 0);
   const std::string repo = p.value("repo", "");
   const int64_t comment_id = p.value<int64_t>("comment_id", 0);
 
   const auto [mode, inst_id] = resolve_repo_auth(guild_id, repo);
-  auto res = github_client_.delete_comment(repo, comment_id, mode, inst_id);
+  GitHubHttpResult res;
+  if (auto user_tok = resolve_linked_user_token(actor_id)) {
+    res = github_client_.delete_comment(repo, comment_id, mode, inst_id, *user_tok);
+    if (!res.is_success() && res.status == 401) {
+      if (auto refreshed = resolve_linked_user_token(actor_id, true)) {
+        res = github_client_.delete_comment(repo, comment_id, mode, inst_id, *refreshed);
+      }
+    }
+  }
+  if (!res.is_success() && res.status != 404 &&
+      (res.status == 0 || should_fallback_user_oauth(res.status))) {
+    res = github_client_.delete_comment(repo, comment_id, mode, inst_id);
+  }
   if (!res.is_success() && res.status != 404) {
     return map_github_failure(res, auth_provider_, inst_id);
   }
@@ -2270,6 +2618,7 @@ JobExecutionResult SyncCoordinator::run_set_issue_state(const OutboxJob& job) {
   if (p.is_discarded()) return JobExecutionResult::permanent_error("Invalid JSON");
 
   const uint64_t guild_id = p.value<uint64_t>("guild_id", 0);
+  const uint64_t actor_id = p.value<uint64_t>("actor_discord_id", 0);
   const std::string repo = p.value("repo", "");
   const int number = p.value("number", 0);
   const IssueState state = issue_state_from_string(p.value("state", "open"));
@@ -2279,7 +2628,19 @@ JobExecutionResult SyncCoordinator::run_set_issue_state(const OutboxJob& job) {
   }
 
   const auto [mode, inst_id] = resolve_repo_auth(guild_id, repo);
-  auto res = github_client_.set_issue_state(repo, number, state, reason, mode, inst_id);
+  GitHubHttpResult res;
+  if (auto user_tok = resolve_linked_user_token(actor_id)) {
+    res = github_client_.set_issue_state(repo, number, state, reason, mode, inst_id, *user_tok);
+    if (!res.is_success() && res.status == 401) {
+      if (auto refreshed = resolve_linked_user_token(actor_id, true)) {
+        res =
+            github_client_.set_issue_state(repo, number, state, reason, mode, inst_id, *refreshed);
+      }
+    }
+  }
+  if (!res.is_success() && (res.status == 0 || should_fallback_user_oauth(res.status))) {
+    res = github_client_.set_issue_state(repo, number, state, reason, mode, inst_id);
+  }
   if (!res.is_success()) {
     return map_github_failure(res, auth_provider_, inst_id);
   }
