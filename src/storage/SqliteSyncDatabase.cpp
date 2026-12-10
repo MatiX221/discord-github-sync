@@ -145,6 +145,7 @@ SyncedThread read_thread(const Statement& st) {
   t.title = st.col_text(7);
   t.applied_tags_json = st.col_text(8);
   t.creator_discord_id = st.col_uint64(9);
+  t.last_discord_message_id = st.col_uint64(10);
   return t;
 }
 
@@ -280,6 +281,7 @@ void SqliteSyncDatabase::initialize() {
       title TEXT NOT NULL,
       applied_tags_json TEXT NOT NULL DEFAULT '[]',
       creator_discord_id INTEGER NOT NULL DEFAULT 0,
+      last_discord_message_id INTEGER NOT NULL DEFAULT 0,
       UNIQUE (repo_full_name, number, forum_channel_id)
     );
     CREATE INDEX IF NOT EXISTS idx_synced_threads_issue ON synced_threads(repo_full_name, number);
@@ -328,6 +330,11 @@ void SqliteSyncDatabase::initialize() {
       updated_at INTEGER NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS sync_checkpoints (
+      repo_full_name TEXT PRIMARY KEY,
+      last_github_synced_at INTEGER NOT NULL DEFAULT 0
+    );
+
     CREATE TABLE IF NOT EXISTS outbox_jobs (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       ordering_key TEXT NOT NULL,
@@ -346,6 +353,9 @@ void SqliteSyncDatabase::initialize() {
   ensure_column_exists(
       db_, "synced_threads", "creator_discord_id",
       "ALTER TABLE synced_threads ADD COLUMN creator_discord_id INTEGER NOT NULL DEFAULT 0;");
+  ensure_column_exists(
+      db_, "synced_threads", "last_discord_message_id",
+      "ALTER TABLE synced_threads ADD COLUMN last_discord_message_id INTEGER NOT NULL DEFAULT 0;");
   ensure_column_exists(
       db_, "synced_messages", "author_discord_id",
       "ALTER TABLE synced_messages ADD COLUMN author_discord_id INTEGER NOT NULL DEFAULT 0;");
@@ -422,8 +432,8 @@ void SqliteSyncDatabase::insert(const ChannelRoute& route) {
 void SqliteSyncDatabase::insert(const SyncedThread& thread) {
   std::lock_guard<std::mutex> lock(mtx_);
   Statement st(db_, R"sql(
-    INSERT INTO synced_threads (thread_id, guild_id, forum_channel_id, repo_full_name, number, entity_type, state, title, applied_tags_json, creator_discord_id)
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+    INSERT INTO synced_threads (thread_id, guild_id, forum_channel_id, repo_full_name, number, entity_type, state, title, applied_tags_json, creator_discord_id, last_discord_message_id)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
     ON CONFLICT(thread_id) DO UPDATE SET
       state = excluded.state,
       title = excluded.title,
@@ -431,7 +441,8 @@ void SqliteSyncDatabase::insert(const SyncedThread& thread) {
       creator_discord_id = CASE
         WHEN synced_threads.creator_discord_id != 0 THEN synced_threads.creator_discord_id
         ELSE excluded.creator_discord_id
-      END;
+      END,
+      last_discord_message_id = MAX(synced_threads.last_discord_message_id, excluded.last_discord_message_id);
   )sql");
   st.bind_uint64(1, thread.thread_id);
   st.bind_uint64(2, thread.guild_id);
@@ -443,6 +454,7 @@ void SqliteSyncDatabase::insert(const SyncedThread& thread) {
   st.bind_text(8, thread.title);
   st.bind_text(9, thread.applied_tags_json);
   st.bind_uint64(10, thread.creator_discord_id);
+  st.bind_uint64(11, thread.last_discord_message_id);
   st.step_done();
 }
 
@@ -531,13 +543,15 @@ void SqliteSyncDatabase::update(const SyncedThread& thread) {
   std::lock_guard<std::mutex> lock(mtx_);
   Statement st(db_, R"sql(
     UPDATE synced_threads
-    SET state = ?1, title = ?2, applied_tags_json = ?3
-    WHERE thread_id = ?4;
+    SET state = ?1, title = ?2, applied_tags_json = ?3,
+        last_discord_message_id = MAX(last_discord_message_id, ?4)
+    WHERE thread_id = ?5;
   )sql");
   st.bind_text(1, issue_state_to_string(thread.state));
   st.bind_text(2, thread.title);
   st.bind_text(3, thread.applied_tags_json);
-  st.bind_uint64(4, thread.thread_id);
+  st.bind_uint64(4, thread.last_discord_message_id);
+  st.bind_uint64(5, thread.thread_id);
   st.step_done();
 }
 
@@ -673,6 +687,28 @@ std::vector<RepoBinding> SqliteSyncDatabase::find_bindings_by_repo(const std::st
   return result;
 }
 
+std::vector<std::string> SqliteSyncDatabase::list_bound_repos() {
+  std::lock_guard<std::mutex> lock(mtx_);
+  Statement st(db_,
+               "SELECT DISTINCT repo_full_name FROM channel_routes WHERE enabled = 1 ORDER BY "
+               "repo_full_name ASC;");
+  std::vector<std::string> result;
+  while (st.step_row()) {
+    result.push_back(st.col_text(0));
+  }
+  return result;
+}
+
+std::vector<uint64_t> SqliteSyncDatabase::list_bound_guilds() {
+  std::lock_guard<std::mutex> lock(mtx_);
+  Statement st(db_, "SELECT DISTINCT guild_id FROM channel_routes WHERE enabled = 1;");
+  std::vector<uint64_t> result;
+  while (st.step_row()) {
+    result.push_back(st.col_uint64(0));
+  }
+  return result;
+}
+
 std::vector<ChannelRoute> SqliteSyncDatabase::find_active_routes(const std::string& repo_full_name,
                                                                    EntityType type) {
   std::lock_guard<std::mutex> lock(mtx_);
@@ -724,7 +760,7 @@ std::vector<ChannelRoute> SqliteSyncDatabase::find_routes_by_guild(uint64_t guil
 std::optional<SyncedThread> SqliteSyncDatabase::find_thread_by_id(uint64_t thread_id) {
   std::lock_guard<std::mutex> lock(mtx_);
   Statement st(db_, R"sql(
-    SELECT thread_id, guild_id, forum_channel_id, repo_full_name, number, entity_type, state, title, applied_tags_json, creator_discord_id
+    SELECT thread_id, guild_id, forum_channel_id, repo_full_name, number, entity_type, state, title, applied_tags_json, creator_discord_id, last_discord_message_id
     FROM synced_threads
     WHERE thread_id = ?1;
   )sql");
@@ -739,7 +775,7 @@ std::optional<SyncedThread> SqliteSyncDatabase::find_thread_by_issue(
     const std::string& repo_full_name, int number, uint64_t forum_channel_id) {
   std::lock_guard<std::mutex> lock(mtx_);
   Statement st(db_, R"sql(
-    SELECT thread_id, guild_id, forum_channel_id, repo_full_name, number, entity_type, state, title, applied_tags_json, creator_discord_id
+    SELECT thread_id, guild_id, forum_channel_id, repo_full_name, number, entity_type, state, title, applied_tags_json, creator_discord_id, last_discord_message_id
     FROM synced_threads
     WHERE repo_full_name = ?1 AND number = ?2 AND forum_channel_id = ?3;
   )sql");
@@ -756,7 +792,7 @@ std::vector<SyncedThread> SqliteSyncDatabase::find_threads_by_issue(
     const std::string& repo_full_name, int number) {
   std::lock_guard<std::mutex> lock(mtx_);
   Statement st(db_, R"sql(
-    SELECT thread_id, guild_id, forum_channel_id, repo_full_name, number, entity_type, state, title, applied_tags_json, creator_discord_id
+    SELECT thread_id, guild_id, forum_channel_id, repo_full_name, number, entity_type, state, title, applied_tags_json, creator_discord_id, last_discord_message_id
     FROM synced_threads
     WHERE repo_full_name = ?1 AND number = ?2;
   )sql");
@@ -772,7 +808,7 @@ std::vector<SyncedThread> SqliteSyncDatabase::find_threads_by_issue(
 std::vector<SyncedThread> SqliteSyncDatabase::find_threads_by_guild(uint64_t guild_id, size_t limit) {
   std::lock_guard<std::mutex> lock(mtx_);
   Statement st(db_, R"sql(
-    SELECT thread_id, guild_id, forum_channel_id, repo_full_name, number, entity_type, state, title, applied_tags_json, creator_discord_id
+    SELECT thread_id, guild_id, forum_channel_id, repo_full_name, number, entity_type, state, title, applied_tags_json, creator_discord_id, last_discord_message_id
     FROM synced_threads
     WHERE guild_id = ?1
     ORDER BY number DESC
@@ -785,6 +821,38 @@ std::vector<SyncedThread> SqliteSyncDatabase::find_threads_by_guild(uint64_t gui
     result.push_back(read_thread(st));
   }
   return result;
+}
+
+std::vector<SyncedThread> SqliteSyncDatabase::find_open_threads(size_t limit) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  Statement st(db_, R"sql(
+    SELECT thread_id, guild_id, forum_channel_id, repo_full_name, number, entity_type, state, title, applied_tags_json, creator_discord_id, last_discord_message_id
+    FROM synced_threads
+    WHERE state = 'open'
+    ORDER BY thread_id DESC
+    LIMIT ?1;
+  )sql");
+  st.bind_int64(1, static_cast<int64_t>(limit));
+  std::vector<SyncedThread> result;
+  while (st.step_row()) {
+    result.push_back(read_thread(st));
+  }
+  return result;
+}
+
+void SqliteSyncDatabase::update_thread_last_message(uint64_t thread_id, uint64_t message_id) {
+  if (thread_id == 0 || message_id == 0) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(mtx_);
+  Statement st(db_, R"sql(
+    UPDATE synced_threads
+    SET last_discord_message_id = MAX(last_discord_message_id, ?1)
+    WHERE thread_id = ?2;
+  )sql");
+  st.bind_uint64(1, message_id);
+  st.bind_uint64(2, thread_id);
+  st.step_done();
 }
 
 std::optional<SyncedMessage> SqliteSyncDatabase::find_message_by_discord_id(
@@ -1210,6 +1278,34 @@ std::vector<OutboxJob> SqliteSyncDatabase::find_failed_jobs(int max_attempts, si
     out.push_back(std::move(job));
   }
   return out;
+}
+
+int64_t SqliteSyncDatabase::get_repo_sync_checkpoint(const std::string& repo_full_name) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  Statement st(db_, R"sql(
+    SELECT last_github_synced_at
+    FROM sync_checkpoints
+    WHERE repo_full_name = ?1;
+  )sql");
+  st.bind_text(1, repo_full_name);
+  if (st.step_row()) {
+    return st.col_int64(0);
+  }
+  return 0;
+}
+
+void SqliteSyncDatabase::upsert_repo_sync_checkpoint(const std::string& repo_full_name,
+                                                     int64_t epoch_sec) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  Statement st(db_, R"sql(
+    INSERT INTO sync_checkpoints (repo_full_name, last_github_synced_at)
+    VALUES (?1, ?2)
+    ON CONFLICT(repo_full_name) DO UPDATE SET
+      last_github_synced_at = MAX(sync_checkpoints.last_github_synced_at, excluded.last_github_synced_at);
+  )sql");
+  st.bind_text(1, repo_full_name);
+  st.bind_int64(2, epoch_sec);
+  st.step_done();
 }
 
 }  // namespace syncbot

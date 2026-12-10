@@ -9,12 +9,15 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <ctime>
+#include <iostream>
 #include <mutex>
 #include <optional>
 #include <regex>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_set>
 #include <utility>
 #include <variant>
@@ -46,6 +49,25 @@ int64_t current_epoch_seconds() {
   return std::chrono::duration_cast<std::chrono::seconds>(
              std::chrono::system_clock::now().time_since_epoch())
       .count();
+}
+
+std::string format_iso8601_utc(int64_t epoch_sec) {
+  std::time_t t = static_cast<std::time_t>(epoch_sec);
+  std::tm utc_tm{};
+#ifdef _WIN32
+  gmtime_s(&utc_tm, &t);
+#else
+  gmtime_r(&t, &utc_tm);
+#endif
+  char buf[32]{};
+  if (std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &utc_tm) == 0) {
+    return "1970-01-01T00:00:00Z";
+  }
+  return std::string(buf);
+}
+
+int64_t discord_snowflake_epoch_sec(uint64_t snowflake) {
+  return static_cast<int64_t>((snowflake >> 22) / 1000ULL + 1420070400ULL);
 }
 
 std::string generate_random_nonce_hex(std::size_t num_bytes = 24) {
@@ -355,6 +377,38 @@ SyncCoordinator::SyncCoordinator(const AppConfig& config,
       tag_mapper_(tag_mapper),
       outbox_worker_(outbox_worker) {}
 
+SyncCoordinator::~SyncCoordinator() {
+  stop_recovery();
+}
+
+void SyncCoordinator::start_recovery() {
+  std::lock_guard<std::mutex> lock(recovery_mtx_);
+  if (recovery_thread_.joinable()) {
+    return;
+  }
+  recovery_stop_ = false;
+  recovery_thread_ = std::thread(&SyncCoordinator::recovery_loop, this);
+}
+
+void SyncCoordinator::stop_recovery() {
+  std::thread to_join;
+  {
+    std::lock_guard<std::mutex> lock(recovery_mtx_);
+    recovery_stop_ = true;
+    recovery_cv_.notify_all();
+    to_join = std::move(recovery_thread_);
+  }
+  if (to_join.joinable()) {
+    to_join.join();
+  }
+}
+
+void SyncCoordinator::trigger_recovery() {
+  std::lock_guard<std::mutex> lock(recovery_mtx_);
+  recovery_requested_ = true;
+  recovery_cv_.notify_all();
+}
+
 void SyncCoordinator::wire_discord_events() {
   DiscordEventCallbacks cb;
   cb.on_ready = [this](const dpp::ready_t& ev) { on_ready(ev); };
@@ -374,6 +428,9 @@ void SyncCoordinator::wire_discord_events() {
 }
 
 void SyncCoordinator::on_ready(const dpp::ready_t& /*event*/) {
+  ready_seen_.store(true);
+  trigger_recovery();
+
   if (!dpp::run_once<struct syncbot_register_slash_commands>()) {
     return;
   }
@@ -808,6 +865,7 @@ void SyncCoordinator::handle_bind_command(const dpp::slashcommand_t& event) {
   if (prs_ch.has_value()) {
     db_.insert(ChannelRoute{guild_id, repo, EntityType::PullRequest, *prs_ch, true});
   }
+  db_.upsert_repo_sync_checkpoint(repo, current_epoch_seconds());
 
   std::string msg = "Bound `" + repo + "` (PAT mode):";
   if (issues_ch.has_value()) {
@@ -881,6 +939,7 @@ std::pair<bool, std::string> SyncCoordinator::handle_oauth_callback(const std::s
     db_.insert(ChannelRoute{pv->guild_id, pv->repo_full_name, EntityType::PullRequest,
                             *pv->prs_channel_id, true});
   }
+  db_.upsert_repo_sync_checkpoint(pv->repo_full_name, current_epoch_seconds());
 
   return {true, "Verified and bound " + pv->repo_full_name + " to your Discord server."};
 }
@@ -1097,6 +1156,8 @@ void SyncCoordinator::handle_create_command(const dpp::slashcommand_t& event) {
   th.title = thread_title;
   th.applied_tags_json = TagSyncMapper::serialize_tags_json(tag_ids);
   th.creator_discord_id = user_id;
+  th.last_discord_message_id =
+      (dc_res.starter_message_id != 0) ? dc_res.starter_message_id : dc_res.thread_id;
   db_.insert(th);
 
   if (dc_res.starter_message_id != 0) {
@@ -1726,6 +1787,7 @@ void SyncCoordinator::on_discord_message_create(const DiscordMessageEvent& event
     rec.author_username = event.author_username;
     rec.author_avatar_url = event.author_avatar_url;
     db_.insert(rec);
+    db_.update_thread_last_message(event.channel_id, event.message_id);
   }
 
   json payload = {
@@ -1900,6 +1962,11 @@ void SyncCoordinator::handle_sync_event(SyncEvent event) {
   std::visit(
       [this](const auto& ev) {
         using T = std::decay_t<decltype(ev)>;
+        if constexpr (!std::is_same_v<T, InstallationEvent>) {
+          if (!ev.repo_full_name.empty()) {
+            db_.upsert_repo_sync_checkpoint(ev.repo_full_name, current_epoch_seconds());
+          }
+        }
         if constexpr (std::is_same_v<T, IssueOpenedEvent>) {
           handle_issue_opened(ev);
         } else if constexpr (std::is_same_v<T, IssueEditedEvent>) {
@@ -2033,7 +2100,8 @@ void SyncCoordinator::handle_issue_edited(const IssueEditedEvent& ev) {
                              payload.dump());
     }
 
-    if (auto starter = db_.find_starter_message(th.thread_id)) {
+    if (auto starter = db_.find_starter_message(th.thread_id);
+        starter.has_value() && starter->author_discord_id == 0) {
       const std::string translated =
           MarkdownTranslator::github_to_discord(ev.body, GitHubToDiscordContext{ev.repo_full_name});
       const std::string body = MarkdownTranslator::truncate_for_discord(
@@ -2300,7 +2368,7 @@ void SyncCoordinator::handle_comment_edited(const CommentEditedEvent& ev) {
   std::unordered_map<uint64_t, std::size_t> per_thread_idx;
   for (auto& msg : msgs) {
     auto th_opt = db_.find_thread_by_id(msg.thread_id);
-    if (!th_opt.has_value()) {
+    if (!th_opt.has_value() || msg.author_discord_id != 0) {
       continue;
     }
     const std::size_t idx = per_thread_idx[msg.thread_id]++;
@@ -2511,6 +2579,7 @@ JobExecutionResult SyncCoordinator::run_create_issue(const OutboxJob& job) {
   th.title = title;
   th.applied_tags_json = p.value("applied_tags_json", "[]");
   th.creator_discord_id = p.value<uint64_t>("creator_discord_id", 0);
+  th.last_discord_message_id = (starter_id != 0) ? starter_id : thread_id;
   db_.insert(th);
 
   SyncedMessage starter;
@@ -2593,6 +2662,7 @@ JobExecutionResult SyncCoordinator::run_create_comment(const OutboxJob& job) {
     msg.author_username = author_username;
     msg.author_avatar_url = author_avatar_url;
     db_.insert(msg);
+    db_.update_thread_last_message(thread_id, discord_msg_id);
   }
   return JobExecutionResult::ok();
 }
@@ -2771,6 +2841,7 @@ JobExecutionResult SyncCoordinator::run_create_thread(const OutboxJob& job) {
   th.state = IssueState::Open;
   th.title = title;
   th.applied_tags_json = TagSyncMapper::serialize_tags_json(tags);
+  th.last_discord_message_id = (res.starter_message_id != 0) ? res.starter_message_id : res.thread_id;
   db_.insert(th);
 
   if (res.starter_message_id != 0) {
@@ -2841,6 +2912,10 @@ JobExecutionResult SyncCoordinator::run_post_discord_message(const OutboxJob& jo
   if (!res.ok) {
     return res.retryable ? JobExecutionResult::retry(res.error_message, res.retry_after_seconds)
                          : JobExecutionResult::permanent_error(res.error_message);
+  }
+
+  if (res.message_id != 0) {
+    db_.update_thread_last_message(thread_id, res.message_id);
   }
 
   if (p.contains("github_comment_id") && res.message_id != 0) {
@@ -2943,6 +3018,12 @@ JobExecutionResult SyncCoordinator::run_update_discord_thread(const OutboxJob& j
     return res.retryable ? JobExecutionResult::retry(res.error_message, res.retry_after_seconds)
                          : JobExecutionResult::permanent_error(res.error_message);
   }
+  if (p.contains("sync_state") && p["sync_state"].is_string() && thread_id != 0) {
+    if (auto th = db_.find_thread_by_id(thread_id)) {
+      th->state = issue_state_from_string(p["sync_state"].get<std::string>());
+      db_.update(*th);
+    }
+  }
   return JobExecutionResult::ok();
 }
 
@@ -2960,6 +3041,371 @@ JobExecutionResult SyncCoordinator::run_delete_discord_thread(const OutboxJob& j
                          : JobExecutionResult::permanent_error(res.error_message);
   }
   return JobExecutionResult::ok();
+}
+
+void SyncCoordinator::recovery_loop() {
+  while (true) {
+    bool run_now = false;
+    {
+      std::unique_lock<std::mutex> lock(recovery_mtx_);
+      recovery_cv_.wait_for(lock, std::chrono::minutes(5), [&]() {
+        return recovery_stop_ || recovery_requested_;
+      });
+      if (recovery_stop_) {
+        break;
+      }
+      if (ready_seen_.load()) {
+        run_now = true;
+      }
+      recovery_requested_ = false;
+    }
+
+    if (!run_now) {
+      continue;
+    }
+
+    // Wait briefly after on_ready so Discord caches populate and slash-command sync finishes.
+    {
+      std::unique_lock<std::mutex> lock(recovery_mtx_);
+      recovery_cv_.wait_for(lock, std::chrono::seconds(2), [&]() { return recovery_stop_; });
+      if (recovery_stop_) {
+        break;
+      }
+    }
+
+    try {
+      recover_github_deltas();
+    } catch (const std::exception& ex) {
+      std::cerr << "[recovery] GitHub delta catch-up failed: " << ex.what() << std::endl;
+    }
+
+    if (recovery_stop_) {
+      break;
+    }
+
+    try {
+      recover_discord_deltas();
+    } catch (const std::exception& ex) {
+      std::cerr << "[recovery] Discord delta catch-up failed: " << ex.what() << std::endl;
+    }
+  }
+}
+
+void SyncCoordinator::recover_github_deltas() {
+  if (recently_queued_gh_issues_.size() > 5000) {
+    recently_queued_gh_issues_.clear();
+  }
+  if (recently_queued_gh_comments_.size() > 5000) {
+    recently_queued_gh_comments_.clear();
+  }
+
+  const auto repos = db_.list_bound_repos();
+  for (const auto& repo : repos) {
+    if (recovery_stop_) {
+      return;
+    }
+
+    auto issue_routes = db_.find_active_routes(repo, EntityType::Issue);
+    auto pr_routes = db_.find_active_routes(repo, EntityType::PullRequest);
+    if (issue_routes.empty() && pr_routes.empty()) {
+      continue;
+    }
+
+    const uint64_t sample_guild_id =
+        !issue_routes.empty() ? issue_routes.front().guild_id : pr_routes.front().guild_id;
+    const auto [mode, inst_id] = resolve_repo_auth(sample_guild_id, repo);
+
+    const int64_t scan_started_at = current_epoch_seconds();
+    const int64_t checkpoint = db_.get_repo_sync_checkpoint(repo);
+    if (checkpoint <= 0) {
+      // Seed baseline timestamp instead of importing pre-existing historical issues.
+      db_.upsert_repo_sync_checkpoint(repo, scan_started_at);
+      continue;
+    }
+
+    const int64_t since_epoch = std::max<int64_t>(0, checkpoint - 60);
+    const std::string since_iso = format_iso8601_utc(since_epoch);
+
+    auto issues_opt = github_client_.list_issues_since(repo, since_iso, mode, inst_id);
+    if (recovery_stop_) {
+      return;
+    }
+    auto comments_opt = github_client_.list_repo_comments_since(repo, since_iso, mode, inst_id);
+    if (!issues_opt.has_value() || !comments_opt.has_value()) {
+      std::cerr << "[recovery] Skipping checkpoint advance for " << repo
+                << " due to GitHub API failure" << std::endl;
+      continue;
+    }
+
+    std::unordered_map<int, EntityType> issue_types;
+    std::size_t queued_issues = 0;
+    std::size_t queued_comments = 0;
+
+    for (const auto& item : *issues_opt) {
+      if (recovery_stop_) {
+        return;
+      }
+      issue_types[item.number] = item.entity_type;
+      const auto& routes = (item.entity_type == EntityType::PullRequest) ? pr_routes : issue_routes;
+      if (routes.empty()) {
+        continue;
+      }
+
+      bool any_existing = false;
+      for (const auto& route : routes) {
+        const std::string qkey =
+            repo + "#" + std::to_string(item.number) + "@" + std::to_string(route.forum_channel_id);
+        if (db_.find_thread_by_issue(repo, item.number, route.forum_channel_id).has_value()) {
+          any_existing = true;
+          recently_queued_gh_issues_.erase(qkey);
+          continue;
+        }
+        if (recently_queued_gh_issues_.find(qkey) != recently_queued_gh_issues_.end()) {
+          continue;
+        }
+        recently_queued_gh_issues_.insert(qkey);
+        ++queued_issues;
+
+        IssueOpenedEvent ev{repo,
+                            item.number,
+                            item.entity_type,
+                            item.title,
+                            item.body,
+                            item.author,
+                            item.author_avatar_url,
+                            item.html_url,
+                            item.labels,
+                            inst_id};
+        enqueue_github_to_discord_issue(ev, route);
+
+        if (item.state == IssueState::Closed) {
+          json close_payload = {
+              {"repo", repo},
+              {"number", item.number},
+              {"forum_channel_id", route.forum_channel_id},
+              {"guild_id", route.guild_id},
+              {"archived", true},
+              {"locked", true},
+              {"sync_state", "closed"},
+          };
+          outbox_worker_.enqueue(github_ordering_key(repo, item.number, route.forum_channel_id),
+                                 TargetPlatform::Discord, OutboxAction::UpdateDiscordThread,
+                                 close_payload.dump());
+        }
+      }
+
+      if (any_existing) {
+        handle_issue_edited(IssueEditedEvent{repo, item.number, item.entity_type, item.title,
+                                             item.body, item.author, item.labels});
+        handle_issue_labels_changed(
+            IssueLabelsChangedEvent{repo, item.number, item.entity_type, item.labels});
+        handle_issue_state_changed(
+            IssueStateChangedEvent{repo, item.number, item.entity_type, item.state,
+                                   item.state_reason, item.author});
+      }
+    }
+
+    for (const auto& c : *comments_opt) {
+      if (recovery_stop_) {
+        return;
+      }
+      if (c.comment_id <= 0 || c.number <= 0) {
+        continue;
+      }
+
+      EntityType etype = EntityType::Issue;
+      if (auto it = issue_types.find(c.number); it != issue_types.end()) {
+        etype = it->second;
+      } else {
+        auto existing_threads = db_.find_threads_by_issue(repo, c.number);
+        if (!existing_threads.empty()) {
+          etype = existing_threads.front().entity_type;
+        }
+      }
+
+      auto existing_msgs = db_.find_messages_by_github_id(c.comment_id);
+      if (!existing_msgs.empty()) {
+        handle_comment_edited(
+            CommentEditedEvent{repo, c.number, c.comment_id, c.body, c.author});
+        continue;
+      }
+
+      const auto& routes = (etype == EntityType::PullRequest) ? pr_routes : issue_routes;
+      for (const auto& route : routes) {
+        const std::string ckey =
+            std::to_string(c.comment_id) + "@" + std::to_string(route.forum_channel_id);
+        if (recently_queued_gh_comments_.find(ckey) != recently_queued_gh_comments_.end()) {
+          continue;
+        }
+        CommentCreatedEvent cev{repo, c.number, etype, c.comment_id,
+                                c.body, c.author, c.author_avatar_url, c.html_url};
+        if (enqueue_github_comment_to_route(cev, route)) {
+          recently_queued_gh_comments_.insert(ckey);
+          ++queued_comments;
+        }
+      }
+    }
+
+    db_.upsert_repo_sync_checkpoint(repo, scan_started_at);
+    if (queued_issues > 0 || queued_comments > 0) {
+      std::cout << "[recovery] GitHub catch-up for " << repo << ": queued " << queued_issues
+                << " missing issue/PR thread(s), " << queued_comments << " missed comment(s)"
+                << std::endl;
+    }
+  }
+}
+
+void SyncCoordinator::recover_missed_thread_messages(const SyncedThread& th,
+                                                     uint64_t after_message_id) {
+  uint64_t cursor = (after_message_id != 0) ? after_message_id : th.thread_id;
+  uint64_t max_seen_id = cursor;
+  std::size_t recovered = 0;
+
+  for (int page = 0; page < 10; ++page) {
+    if (recovery_stop_) {
+      return;
+    }
+    auto msgs_opt = discord_adapter_.get_messages_after(th.thread_id, cursor, 100);
+    if (!msgs_opt.has_value() || msgs_opt->empty()) {
+      break;
+    }
+
+    for (auto m : *msgs_opt) {
+      if (m.guild_id == 0) m.guild_id = th.guild_id;
+      if (m.parent_id == 0) m.parent_id = th.forum_channel_id;
+      if (m.message_id > max_seen_id) {
+        max_seen_id = m.message_id;
+      }
+      if (m.is_bot || m.webhook_id.has_value() || m.message_id == th.thread_id) {
+        continue;
+      }
+      if (db_.find_message_by_discord_id(m.message_id).has_value()) {
+        continue;
+      }
+      if (m.content.empty() && m.attachments.empty()) {
+        continue;
+      }
+      on_discord_message_create(m);
+      ++recovered;
+    }
+
+    cursor = msgs_opt->back().message_id;
+    if (msgs_opt->size() < 100) {
+      break;
+    }
+  }
+
+  if (max_seen_id > th.last_discord_message_id) {
+    db_.update_thread_last_message(th.thread_id, max_seen_id);
+  }
+  if (recovered > 0) {
+    std::cout << "[recovery] Discord catch-up for thread " << th.thread_id << " ("
+              << th.repo_full_name << "#" << th.number << "): queued " << recovered
+              << " missed message(s)" << std::endl;
+  }
+}
+
+void SyncCoordinator::recover_discord_deltas() {
+  const auto open_threads = db_.find_open_threads(200);
+  for (const auto& th : open_threads) {
+    if (recovery_stop_) {
+      return;
+    }
+    if (th.thread_id == 0) {
+      continue;
+    }
+
+    auto tf = discord_adapter_.get_thread(th.thread_id);
+    if (tf.not_found) {
+      std::cout << "[recovery] Thread " << th.thread_id << " (" << th.repo_full_name << "#"
+                << th.number << ") was deleted on Discord while offline; cleaning up" << std::endl;
+      on_discord_thread_delete(
+          DiscordThreadDeleteEvent{th.thread_id, th.guild_id, th.forum_channel_id});
+      continue;
+    }
+    if (!tf.ok) {
+      continue;
+    }
+
+    on_discord_thread_update(tf.thread);
+    recover_missed_thread_messages(
+        th, th.last_discord_message_id != 0 ? th.last_discord_message_id : th.thread_id);
+  }
+
+  const auto guilds = db_.list_bound_guilds();
+  for (uint64_t guild_id : guilds) {
+    if (recovery_stop_) {
+      return;
+    }
+    auto active_opt = discord_adapter_.get_active_threads(guild_id);
+    if (!active_opt.has_value()) {
+      continue;
+    }
+
+    for (const auto& t : *active_opt) {
+      if (recovery_stop_) {
+        return;
+      }
+      if (auto th_opt = db_.find_thread_by_id(t.thread_id)) {
+        if (th_opt->state == IssueState::Closed && !t.archived) {
+          on_discord_thread_update(t);
+          recover_missed_thread_messages(*th_opt, th_opt->last_discord_message_id != 0
+                                                      ? th_opt->last_discord_message_id
+                                                      : th_opt->thread_id);
+        }
+        continue;
+      }
+
+      if (t.archived || t.thread_id == 0 || t.forum_channel_id == 0) {
+        continue;
+      }
+      {
+        std::lock_guard<std::mutex> lock(pending_mtx_);
+        if (creating_threads_.count(t.thread_id) > 0) {
+          continue;
+        }
+      }
+
+      const auto routes = db_.find_routes_by_forum(t.forum_channel_id);
+      std::string repo;
+      bool issues_enabled = false;
+      for (const auto& r : routes) {
+        if (r.enabled && r.guild_id == guild_id && r.entity_type == EntityType::Issue) {
+          repo = r.repo_full_name;
+          issues_enabled = true;
+          break;
+        }
+      }
+      if (!issues_enabled || repo.empty()) {
+        continue;
+      }
+
+      auto binding = db_.find_binding(guild_id, repo);
+      if (!binding.has_value() || discord_snowflake_epoch_sec(t.thread_id) < binding->created_at) {
+        continue;
+      }
+
+      auto msgs_opt = discord_adapter_.get_messages_after(t.thread_id, t.thread_id - 1, 100);
+      if (!msgs_opt.has_value() || msgs_opt->empty()) {
+        continue;
+      }
+      const auto& first_msg = msgs_opt->front();
+      if (first_msg.message_id != t.thread_id || first_msg.is_bot ||
+          first_msg.webhook_id.has_value()) {
+        continue;
+      }
+
+      on_discord_thread_create(t);
+      for (auto m : *msgs_opt) {
+        if (m.guild_id == 0) m.guild_id = guild_id;
+        if (m.parent_id == 0) m.parent_id = t.forum_channel_id;
+        if (m.is_bot || m.webhook_id.has_value()) {
+          continue;
+        }
+        on_discord_message_create(m);
+      }
+    }
+  }
 }
 
 }  // namespace syncbot

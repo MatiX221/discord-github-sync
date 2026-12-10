@@ -78,6 +78,12 @@ struct DiscordSimpleResult {
   std::string error_message;
 };
 
+struct DiscordThreadFetchResult {
+  bool ok = false;
+  bool not_found = false;
+  DiscordThreadEvent thread;
+};
+
 struct DiscordEventCallbacks {
   std::function<void(const dpp::ready_t&)> on_ready;
   std::function<void(const dpp::slashcommand_t&)> on_slash_command;
@@ -142,6 +148,12 @@ public:
 
   std::vector<ForumTagInfo> get_forum_tags(uint64_t forum_channel_id);
   std::optional<uint64_t> create_forum_tag(uint64_t forum_channel_id, const std::string& name);
+
+  DiscordThreadFetchResult get_thread(uint64_t thread_id);
+  std::optional<std::vector<DiscordMessageEvent>> get_messages_after(uint64_t channel_id,
+                                                                     uint64_t after_message_id,
+                                                                     uint64_t limit = 100);
+  std::optional<std::vector<DiscordThreadEvent>> get_active_threads(uint64_t guild_id);
 
   std::optional<std::string> resolve_username(uint64_t user_id) const;
   std::optional<std::string> resolve_channel_name(uint64_t channel_id) const;

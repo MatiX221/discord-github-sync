@@ -3,11 +3,13 @@
 
 #include <dpp/dpp.h>
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -34,8 +36,11 @@ public:
                   DiscordAdapter& discord_adapter,
                   TagSyncMapper& tag_mapper,
                   OutboxWorker& outbox_worker);
+  ~SyncCoordinator();
 
   void wire_discord_events();
+  void start_recovery();
+  void stop_recovery();
   void handle_sync_event(SyncEvent event);
   std::pair<bool, std::string> handle_oauth_callback(const std::string& code,
                                                      const std::string& state);
@@ -119,6 +124,11 @@ private:
 
   void enqueue_github_to_discord_issue(const IssueOpenedEvent& ev, const ChannelRoute& route);
   bool enqueue_github_comment_to_route(const CommentCreatedEvent& ev, const ChannelRoute& route);
+  void trigger_recovery();
+  void recovery_loop();
+  void recover_github_deltas();
+  void recover_discord_deltas();
+  void recover_missed_thread_messages(const SyncedThread& th, uint64_t after_message_id);
 
   const AppConfig& config_;
   ISyncDatabase& db_;
@@ -134,6 +144,15 @@ private:
   std::unordered_map<std::string, int> inflight_repo_comments_;
   std::unordered_map<uint64_t, PendingThreadCreate> pending_thread_creates_;
   std::unordered_set<uint64_t> creating_threads_;
+
+  std::mutex recovery_mtx_;
+  std::condition_variable recovery_cv_;
+  std::thread recovery_thread_;
+  bool recovery_stop_ = false;
+  bool recovery_requested_ = false;
+  std::atomic<bool> ready_seen_{false};
+  std::unordered_set<std::string> recently_queued_gh_issues_;
+  std::unordered_set<std::string> recently_queued_gh_comments_;
 };
 
 }  // namespace syncbot

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <future>
@@ -501,6 +502,78 @@ GitHubHttpResult GitHubClient::delete_comment(
       dpp::m_delete, "", mode, installation_id, user_token_override);
 }
 
+namespace {
+
+int parse_issue_number_from_url(std::string_view url) {
+  const auto slash = url.rfind('/');
+  if (slash == std::string_view::npos || slash + 1 >= url.size()) {
+    return 0;
+  }
+  const std::string_view tail = url.substr(slash + 1);
+  int num = 0;
+  const auto [ptr, ec] = std::from_chars(tail.data(), tail.data() + tail.size(), num);
+  if (ec != std::errc{} || ptr != tail.data() + tail.size() || num <= 0) {
+    return 0;
+  }
+  return num;
+}
+
+GitHubIssueSummary parse_issue_summary(const json& item) {
+  GitHubIssueSummary s;
+  s.number = item.value("number", 0);
+  s.entity_type = item.contains("pull_request") ? EntityType::PullRequest : EntityType::Issue;
+  const std::string st = item.value("state", "open");
+  s.state = (st == "closed") ? IssueState::Closed : IssueState::Open;
+  if (item.contains("state_reason") && item["state_reason"].is_string()) {
+    const std::string reason = item["state_reason"].get<std::string>();
+    if (!reason.empty()) {
+      s.state_reason = reason;
+    }
+  }
+  s.title = item.value("title", "");
+  if (item.contains("body") && item["body"].is_string()) {
+    s.body = item["body"].get<std::string>();
+  }
+  if (item.contains("user") && item["user"].is_object()) {
+    s.author = item["user"].value("login", "unknown");
+    s.author_avatar_url = item["user"].value("avatar_url", "");
+  }
+  s.html_url = item.value("html_url", "");
+  if (item.contains("labels") && item["labels"].is_array()) {
+    for (const auto& lbl : item["labels"]) {
+      if (lbl.is_object() && lbl.contains("name") && lbl["name"].is_string()) {
+        s.labels.push_back(lbl["name"].get<std::string>());
+      }
+    }
+  }
+  return s;
+}
+
+GitHubCommentSummary parse_comment_summary(const json& item, int fallback_number) {
+  GitHubCommentSummary c;
+  c.comment_id = item.value<int64_t>("id", 0);
+  if (c.comment_id <= 0) {
+    return c;
+  }
+  c.number = fallback_number;
+  if (c.number <= 0 && item.contains("issue_url") && item["issue_url"].is_string()) {
+    c.number = parse_issue_number_from_url(item["issue_url"].get<std::string>());
+  }
+  if (item.contains("body") && item["body"].is_string()) {
+    c.body = item["body"].get<std::string>();
+  }
+  if (item.contains("user") && item["user"].is_object()) {
+    c.author = item["user"].value("login", "unknown");
+    c.author_avatar_url = item["user"].value("avatar_url", "");
+  } else {
+    c.author = "unknown";
+  }
+  c.html_url = item.value("html_url", "");
+  return c;
+}
+
+}  // namespace
+
 std::vector<GitHubIssueSummary> GitHubClient::list_issues(const std::string& repo_full_name,
                                                           const std::string& state,
                                                           int limit,
@@ -523,29 +596,7 @@ std::vector<GitHubIssueSummary> GitHubClient::list_issues(const std::string& rep
   std::vector<GitHubIssueSummary> items;
   items.reserve(parsed.size());
   for (const auto& item : parsed) {
-    GitHubIssueSummary s;
-    s.number = item.value("number", 0);
-    s.entity_type =
-        item.contains("pull_request") ? EntityType::PullRequest : EntityType::Issue;
-    const std::string st = item.value("state", "open");
-    s.state = (st == "closed") ? IssueState::Closed : IssueState::Open;
-    s.title = item.value("title", "");
-    if (item.contains("body") && item["body"].is_string()) {
-      s.body = item["body"].get<std::string>();
-    }
-    if (item.contains("user") && item["user"].is_object()) {
-      s.author = item["user"].value("login", "unknown");
-      s.author_avatar_url = item["user"].value("avatar_url", "");
-    }
-    s.html_url = item.value("html_url", "");
-    if (item.contains("labels") && item["labels"].is_array()) {
-      for (const auto& lbl : item["labels"]) {
-        if (lbl.is_object() && lbl.contains("name") && lbl["name"].is_string()) {
-          s.labels.push_back(lbl["name"].get<std::string>());
-        }
-      }
-    }
-    items.push_back(std::move(s));
+    items.push_back(parse_issue_summary(item));
   }
   return items;
 }
@@ -569,22 +620,83 @@ std::vector<GitHubCommentSummary> GitHubClient::list_issue_comments(
     }
 
     for (const auto& item : parsed) {
-      GitHubCommentSummary c;
-      c.comment_id = item.value<int64_t>("id", 0);
-      if (c.comment_id <= 0) {
-        continue;
+      GitHubCommentSummary c = parse_comment_summary(item, number);
+      if (c.comment_id > 0) {
+        comments.push_back(std::move(c));
       }
-      if (item.contains("body") && item["body"].is_string()) {
-        c.body = item["body"].get<std::string>();
+    }
+    if (parsed.size() < 100) {
+      break;
+    }
+  }
+  return comments;
+}
+
+std::optional<std::vector<GitHubIssueSummary>> GitHubClient::list_issues_since(
+    const std::string& repo_full_name,
+    const std::string& since_iso,
+    std::optional<AuthMode> mode,
+    std::optional<int64_t> installation_id,
+    int max_pages) {
+  std::vector<GitHubIssueSummary> items;
+  const int pages = std::clamp(max_pages, 1, 50);
+  for (int page = 1; page <= pages; ++page) {
+    const std::string path = "/repos/" + repo_full_name + "/issues?state=all&since=" +
+                             url_encode(since_iso) +
+                             "&sort=updated&direction=asc&per_page=100&page=" +
+                             std::to_string(page);
+    GitHubHttpResult res =
+        request_authed(repo_full_name, path, dpp::m_get, "", mode, installation_id);
+    if (!res.is_success()) {
+      return std::nullopt;
+    }
+    auto parsed = json::parse(res.body, nullptr, false);
+    if (parsed.is_discarded() || !parsed.is_array()) {
+      return std::nullopt;
+    }
+    if (parsed.empty()) {
+      break;
+    }
+    for (const auto& item : parsed) {
+      items.push_back(parse_issue_summary(item));
+    }
+    if (parsed.size() < 100) {
+      break;
+    }
+  }
+  return items;
+}
+
+std::optional<std::vector<GitHubCommentSummary>> GitHubClient::list_repo_comments_since(
+    const std::string& repo_full_name,
+    const std::string& since_iso,
+    std::optional<AuthMode> mode,
+    std::optional<int64_t> installation_id,
+    int max_pages) {
+  std::vector<GitHubCommentSummary> comments;
+  const int pages = std::clamp(max_pages, 1, 50);
+  for (int page = 1; page <= pages; ++page) {
+    const std::string path = "/repos/" + repo_full_name + "/issues/comments?since=" +
+                             url_encode(since_iso) +
+                             "&sort=updated&direction=asc&per_page=100&page=" +
+                             std::to_string(page);
+    GitHubHttpResult res =
+        request_authed(repo_full_name, path, dpp::m_get, "", mode, installation_id);
+    if (!res.is_success()) {
+      return std::nullopt;
+    }
+    auto parsed = json::parse(res.body, nullptr, false);
+    if (parsed.is_discarded() || !parsed.is_array()) {
+      return std::nullopt;
+    }
+    if (parsed.empty()) {
+      break;
+    }
+    for (const auto& item : parsed) {
+      GitHubCommentSummary c = parse_comment_summary(item, 0);
+      if (c.comment_id > 0 && c.number > 0) {
+        comments.push_back(std::move(c));
       }
-      if (item.contains("user") && item["user"].is_object()) {
-        c.author = item["user"].value("login", "unknown");
-        c.author_avatar_url = item["user"].value("avatar_url", "");
-      } else {
-        c.author = "unknown";
-      }
-      c.html_url = item.value("html_url", "");
-      comments.push_back(std::move(c));
     }
     if (parsed.size() < 100) {
       break;

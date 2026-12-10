@@ -46,6 +46,8 @@ public:
                                                   const std::string& repo_full_name) = 0;
   virtual std::vector<RepoBinding> find_bindings_by_guild(uint64_t guild_id) = 0;
   virtual std::vector<RepoBinding> find_bindings_by_repo(const std::string& repo_full_name) = 0;
+  virtual std::vector<std::string> list_bound_repos() = 0;
+  virtual std::vector<uint64_t> list_bound_guilds() = 0;
 
   virtual std::vector<ChannelRoute> find_active_routes(const std::string& repo_full_name,
                                                        EntityType type) = 0;
@@ -60,6 +62,8 @@ public:
                                                           int number) = 0;
   virtual std::vector<SyncedThread> find_threads_by_guild(uint64_t guild_id,
                                                           size_t limit = 50) = 0;
+  virtual std::vector<SyncedThread> find_open_threads(size_t limit = 200) = 0;
+  virtual void update_thread_last_message(uint64_t thread_id, uint64_t message_id) = 0;
 
   virtual std::optional<SyncedMessage> find_message_by_discord_id(uint64_t discord_msg_id) = 0;
   virtual std::optional<SyncedMessage> find_message_by_github_id(uint64_t thread_id,
@@ -86,6 +90,11 @@ public:
   virtual void upsert_linked_user(const LinkedGitHubUser& user) = 0;
   virtual std::optional<LinkedGitHubUser> find_linked_user(uint64_t discord_user_id) = 0;
   virtual void delete_linked_user(uint64_t discord_user_id) = 0;
+
+  // Incremental recovery checkpoints
+  virtual int64_t get_repo_sync_checkpoint(const std::string& repo_full_name) = 0;
+  virtual void upsert_repo_sync_checkpoint(const std::string& repo_full_name,
+                                           int64_t epoch_sec) = 0;
 
   // Deletions & atomic queue operations
   virtual void delete_thread(uint64_t thread_id) = 0;

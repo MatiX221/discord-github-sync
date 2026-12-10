@@ -57,6 +57,7 @@ struct GitHubIssueSummary {
   int number = 0;
   EntityType entity_type = EntityType::Issue;
   IssueState state = IssueState::Open;
+  std::optional<std::string> state_reason;
   std::string title;
   std::string body;
   std::string author;
@@ -67,6 +68,7 @@ struct GitHubIssueSummary {
 
 struct GitHubCommentSummary {
   int64_t comment_id = 0;
+  int number = 0;
   std::string body;
   std::string author;
   std::string author_avatar_url;
@@ -164,6 +166,20 @@ public:
                                                           int number,
                                                           std::optional<AuthMode> mode,
                                                           std::optional<int64_t> installation_id);
+
+  std::optional<std::vector<GitHubIssueSummary>> list_issues_since(
+      const std::string& repo_full_name,
+      const std::string& since_iso,
+      std::optional<AuthMode> mode,
+      std::optional<int64_t> installation_id,
+      int max_pages = 10);
+
+  std::optional<std::vector<GitHubCommentSummary>> list_repo_comments_since(
+      const std::string& repo_full_name,
+      const std::string& since_iso,
+      std::optional<AuthMode> mode,
+      std::optional<int64_t> installation_id,
+      int max_pages = 10);
 
   // OAuth helpers for GitHub App /bind verification and /link user attribution
   std::optional<std::string> exchange_oauth_code(const std::string& client_id,

@@ -107,6 +107,7 @@ int main() {
 
     outbox_worker.start();
     webhook_server.start();
+    coordinator.start_recovery();
     cluster.start(dpp::st_return);
 
     std::cout << "discord-github-sync listening on " << config.webhook_host << ":" << config.port
@@ -117,6 +118,7 @@ int main() {
     }
 
     std::cout << "Shutting down gracefully..." << std::endl;
+    coordinator.stop_recovery();
     webhook_server.stop();
     outbox_worker.stop();
     cluster.shutdown();

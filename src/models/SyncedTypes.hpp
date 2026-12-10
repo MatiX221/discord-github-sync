@@ -30,6 +30,7 @@ struct SyncedThread {
   std::string title;
   std::string applied_tags_json = "[]";
   uint64_t creator_discord_id = 0;
+  uint64_t last_discord_message_id = 0;
 };
 
 struct SyncedMessage {

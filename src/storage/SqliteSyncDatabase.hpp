@@ -42,6 +42,8 @@ public:
                                           const std::string& repo_full_name) override;
   std::vector<RepoBinding> find_bindings_by_guild(uint64_t guild_id) override;
   std::vector<RepoBinding> find_bindings_by_repo(const std::string& repo_full_name) override;
+  std::vector<std::string> list_bound_repos() override;
+  std::vector<uint64_t> list_bound_guilds() override;
 
   std::vector<ChannelRoute> find_active_routes(const std::string& repo_full_name,
                                                EntityType type) override;
@@ -56,6 +58,8 @@ public:
                                                   int number) override;
   std::vector<SyncedThread> find_threads_by_guild(uint64_t guild_id,
                                                   size_t limit = 50) override;
+  std::vector<SyncedThread> find_open_threads(size_t limit = 200) override;
+  void update_thread_last_message(uint64_t thread_id, uint64_t message_id) override;
 
   std::optional<SyncedMessage> find_message_by_discord_id(uint64_t discord_msg_id) override;
   std::optional<SyncedMessage> find_message_by_github_id(uint64_t thread_id,
@@ -81,6 +85,10 @@ public:
   void upsert_linked_user(const LinkedGitHubUser& user) override;
   std::optional<LinkedGitHubUser> find_linked_user(uint64_t discord_user_id) override;
   void delete_linked_user(uint64_t discord_user_id) override;
+
+  int64_t get_repo_sync_checkpoint(const std::string& repo_full_name) override;
+  void upsert_repo_sync_checkpoint(const std::string& repo_full_name,
+                                   int64_t epoch_sec) override;
 
   void delete_thread(uint64_t thread_id) override;
   void delete_message(uint64_t discord_msg_id) override;

@@ -93,6 +93,39 @@ void apply_http_error_metadata(ResultT& out, const dpp::confirmation_callback_t&
   }
 }
 
+DiscordThreadEvent to_discord_thread_event(const dpp::thread& t) {
+  DiscordThreadEvent ev;
+  ev.thread_id = static_cast<uint64_t>(t.id);
+  ev.guild_id = static_cast<uint64_t>(t.guild_id);
+  ev.forum_channel_id = static_cast<uint64_t>(t.parent_id);
+  ev.owner_id = static_cast<uint64_t>(t.owner_id);
+  ev.name = t.name;
+  ev.archived = t.metadata.archived;
+  ev.locked = t.metadata.locked;
+  ev.applied_tags = convert_snowflakes(t.applied_tags);
+  return ev;
+}
+
+DiscordMessageEvent to_discord_message_event(const dpp::message& msg) {
+  DiscordMessageEvent ev;
+  ev.message_id = static_cast<uint64_t>(msg.id);
+  ev.channel_id = static_cast<uint64_t>(msg.channel_id);
+  ev.guild_id = static_cast<uint64_t>(msg.guild_id);
+  if (auto* ch = dpp::find_channel(msg.channel_id)) {
+    ev.parent_id = static_cast<uint64_t>(ch->parent_id);
+  }
+  ev.author_id = static_cast<uint64_t>(msg.author.id);
+  ev.author_username = msg.author.username;
+  ev.author_avatar_url = msg.author.get_avatar_url();
+  ev.is_bot = msg.author.is_bot();
+  if (msg.webhook_id != 0) {
+    ev.webhook_id = static_cast<uint64_t>(msg.webhook_id);
+  }
+  ev.content = msg.content;
+  ev.attachments = convert_attachments(msg.attachments);
+  return ev;
+}
+
 }  // namespace
 
 DiscordAdapter::DiscordAdapter(dpp::cluster& cluster) : cluster_(cluster) {}
@@ -122,32 +155,14 @@ void DiscordAdapter::attach_callbacks(DiscordEventCallbacks callbacks) {
     if (!callbacks_.on_thread_create) {
       return;
     }
-    DiscordThreadEvent ev;
-    ev.thread_id = static_cast<uint64_t>(event.created.id);
-    ev.guild_id = static_cast<uint64_t>(event.created.guild_id);
-    ev.forum_channel_id = static_cast<uint64_t>(event.created.parent_id);
-    ev.owner_id = static_cast<uint64_t>(event.created.owner_id);
-    ev.name = event.created.name;
-    ev.archived = event.created.metadata.archived;
-    ev.locked = event.created.metadata.locked;
-    ev.applied_tags = convert_snowflakes(event.created.applied_tags);
-    callbacks_.on_thread_create(ev);
+    callbacks_.on_thread_create(to_discord_thread_event(event.created));
   });
 
   cluster_.on_thread_update([this](const dpp::thread_update_t& event) {
     if (!callbacks_.on_thread_update) {
       return;
     }
-    DiscordThreadEvent ev;
-    ev.thread_id = static_cast<uint64_t>(event.updated.id);
-    ev.guild_id = static_cast<uint64_t>(event.updated.guild_id);
-    ev.forum_channel_id = static_cast<uint64_t>(event.updated.parent_id);
-    ev.owner_id = static_cast<uint64_t>(event.updated.owner_id);
-    ev.name = event.updated.name;
-    ev.archived = event.updated.metadata.archived;
-    ev.locked = event.updated.metadata.locked;
-    ev.applied_tags = convert_snowflakes(event.updated.applied_tags);
-    callbacks_.on_thread_update(ev);
+    callbacks_.on_thread_update(to_discord_thread_event(event.updated));
   });
 
   cluster_.on_thread_delete([this](const dpp::thread_delete_t& event) {
@@ -165,46 +180,14 @@ void DiscordAdapter::attach_callbacks(DiscordEventCallbacks callbacks) {
     if (!callbacks_.on_message_create) {
       return;
     }
-    DiscordMessageEvent ev;
-    ev.message_id = static_cast<uint64_t>(event.msg.id);
-    ev.channel_id = static_cast<uint64_t>(event.msg.channel_id);
-    ev.guild_id = static_cast<uint64_t>(event.msg.guild_id);
-    if (auto* ch = dpp::find_channel(event.msg.channel_id)) {
-      ev.parent_id = static_cast<uint64_t>(ch->parent_id);
-    }
-    ev.author_id = static_cast<uint64_t>(event.msg.author.id);
-    ev.author_username = event.msg.author.username;
-    ev.author_avatar_url = event.msg.author.get_avatar_url();
-    ev.is_bot = event.msg.author.is_bot();
-    if (event.msg.webhook_id != 0) {
-      ev.webhook_id = static_cast<uint64_t>(event.msg.webhook_id);
-    }
-    ev.content = event.msg.content;
-    ev.attachments = convert_attachments(event.msg.attachments);
-    callbacks_.on_message_create(ev);
+    callbacks_.on_message_create(to_discord_message_event(event.msg));
   });
 
   cluster_.on_message_update([this](const dpp::message_update_t& event) {
     if (!callbacks_.on_message_update) {
       return;
     }
-    DiscordMessageEvent ev;
-    ev.message_id = static_cast<uint64_t>(event.msg.id);
-    ev.channel_id = static_cast<uint64_t>(event.msg.channel_id);
-    ev.guild_id = static_cast<uint64_t>(event.msg.guild_id);
-    if (auto* ch = dpp::find_channel(event.msg.channel_id)) {
-      ev.parent_id = static_cast<uint64_t>(ch->parent_id);
-    }
-    ev.author_id = static_cast<uint64_t>(event.msg.author.id);
-    ev.author_username = event.msg.author.username;
-    ev.author_avatar_url = event.msg.author.get_avatar_url();
-    ev.is_bot = event.msg.author.is_bot();
-    if (event.msg.webhook_id != 0) {
-      ev.webhook_id = static_cast<uint64_t>(event.msg.webhook_id);
-    }
-    ev.content = event.msg.content;
-    ev.attachments = convert_attachments(event.msg.attachments);
-    callbacks_.on_message_update(ev);
+    callbacks_.on_message_update(to_discord_message_event(event.msg));
   });
 
   cluster_.on_message_delete([this](const dpp::message_delete_t& event) {
@@ -826,6 +809,101 @@ std::optional<std::string> DiscordAdapter::resolve_role_name(uint64_t role_id) c
     return role->name;
   }
   return std::nullopt;
+}
+
+DiscordThreadFetchResult DiscordAdapter::get_thread(uint64_t thread_id) {
+  auto promise = std::make_shared<std::promise<DiscordThreadFetchResult>>();
+  auto future = promise->get_future();
+
+  cluster_.thread_get(dpp::snowflake(thread_id),
+                      [promise](const dpp::confirmation_callback_t& cc) {
+                        DiscordThreadFetchResult res;
+                        if (cc.is_error()) {
+                          if (cc.http_info.status == 404 || cc.get_error().code == 10003) {
+                            res.not_found = true;
+                          }
+                        } else {
+                          res.ok = true;
+                          res.thread = to_discord_thread_event(std::get<dpp::thread>(cc.value));
+                        }
+                        try {
+                          promise->set_value(std::move(res));
+                        } catch (const std::future_error&) {
+                        }
+                      });
+
+  if (future.wait_for(kDiscordRestTimeout) != std::future_status::ready) {
+    return {};
+  }
+  return future.get();
+}
+
+std::optional<std::vector<DiscordMessageEvent>> DiscordAdapter::get_messages_after(
+    uint64_t channel_id,
+    uint64_t after_message_id,
+    uint64_t limit) {
+  auto promise = std::make_shared<std::promise<std::optional<std::vector<DiscordMessageEvent>>>>();
+  auto future = promise->get_future();
+
+  const uint64_t clamped_limit = std::min<uint64_t>(std::max<uint64_t>(limit, 1), 100);
+  cluster_.messages_get(
+      dpp::snowflake(channel_id), 0, 0, dpp::snowflake(after_message_id), clamped_limit,
+      [promise](const dpp::confirmation_callback_t& cc) {
+        std::optional<std::vector<DiscordMessageEvent>> out;
+        if (!cc.is_error()) {
+          const auto& msg_map = std::get<dpp::message_map>(cc.value);
+          std::vector<DiscordMessageEvent> msgs;
+          msgs.reserve(msg_map.size());
+          for (const auto& [id, msg] : msg_map) {
+            (void)id;
+            msgs.push_back(to_discord_message_event(msg));
+          }
+          std::sort(msgs.begin(), msgs.end(),
+                    [](const DiscordMessageEvent& a, const DiscordMessageEvent& b) {
+                      return a.message_id < b.message_id;
+                    });
+          out = std::move(msgs);
+        }
+        try {
+          promise->set_value(std::move(out));
+        } catch (const std::future_error&) {
+        }
+      });
+
+  if (future.wait_for(kDiscordRestTimeout) != std::future_status::ready) {
+    return std::nullopt;
+  }
+  return future.get();
+}
+
+std::optional<std::vector<DiscordThreadEvent>> DiscordAdapter::get_active_threads(
+    uint64_t guild_id) {
+  auto promise = std::make_shared<std::promise<std::optional<std::vector<DiscordThreadEvent>>>>();
+  auto future = promise->get_future();
+
+  cluster_.threads_get_active(
+      dpp::snowflake(guild_id), [promise](const dpp::confirmation_callback_t& cc) {
+        std::optional<std::vector<DiscordThreadEvent>> out;
+        if (!cc.is_error()) {
+          const auto& active = std::get<dpp::active_threads>(cc.value);
+          std::vector<DiscordThreadEvent> threads;
+          threads.reserve(active.size());
+          for (const auto& [id, info] : active) {
+            (void)id;
+            threads.push_back(to_discord_thread_event(info.active_thread));
+          }
+          out = std::move(threads);
+        }
+        try {
+          promise->set_value(std::move(out));
+        } catch (const std::future_error&) {
+        }
+      });
+
+  if (future.wait_for(kDiscordRestTimeout) != std::future_status::ready) {
+    return std::nullopt;
+  }
+  return future.get();
 }
 
 }  // namespace syncbot
