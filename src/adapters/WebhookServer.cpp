@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <iostream>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -141,15 +142,20 @@ void WebhookServer::register_routes() {
   });
 
   auto webhook_handler = [this](const httplib::Request& req, httplib::Response& res) {
+    const std::string gh_event = req.get_header_value("X-GitHub-Event");
+    const std::string delivery = req.get_header_value("X-GitHub-Delivery");
     const std::string signature = req.get_header_value("X-Hub-Signature-256");
     if (!WebhookSignature::verify_sha256(webhook_secret_, req.body, signature)) {
+      std::cerr << "[webhook] 401 invalid signature for event=" << gh_event
+                << " delivery=" << delivery << " (check GITHUB_WEBHOOK_SECRET matches GitHub App / repo webhook)"
+                << std::endl;
       res.status = 401;
       res.set_content("invalid signature", "text/plain");
       return;
     }
 
-    const std::string gh_event = req.get_header_value("X-GitHub-Event");
     if (gh_event == "ping") {
+      std::cout << "[webhook] ping ok (delivery=" << delivery << ")" << std::endl;
       res.status = 200;
       res.set_content("pong", "text/plain");
       return;
@@ -157,12 +163,21 @@ void WebhookServer::register_routes() {
 
     auto payload = json::parse(req.body, nullptr, false);
     if (payload.is_discarded() || !payload.is_object()) {
+      std::cerr << "[webhook] 400 invalid json for event=" << gh_event
+                << " delivery=" << delivery << std::endl;
       res.status = 400;
       res.set_content("invalid json", "text/plain");
       return;
     }
 
     const std::string action = safe_string(payload, "action");
+    std::string repo_name;
+    if (payload.contains("repository") && payload["repository"].is_object()) {
+      repo_name = safe_string(payload["repository"], "full_name");
+    }
+    std::cout << "[webhook] event=" << gh_event << " action=" << action
+              << (repo_name.empty() ? "" : (" repo=" + repo_name))
+              << " delivery=" << delivery << std::endl;
     std::optional<int64_t> installation_id;
     if (payload.contains("installation") && payload["installation"].is_object() &&
         payload["installation"].contains("id")) {
