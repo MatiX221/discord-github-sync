@@ -65,6 +65,14 @@ struct GitHubIssueSummary {
   std::vector<std::string> labels;
 };
 
+struct GitHubCommentSummary {
+  int64_t comment_id = 0;
+  std::string body;
+  std::string author;
+  std::string author_avatar_url;
+  std::string html_url;
+};
+
 class GitHubClient {
 public:
   GitHubClient(dpp::cluster& cluster, IGitHubAuthProvider& auth_provider);
@@ -151,6 +159,11 @@ public:
                                               int limit,
                                               std::optional<AuthMode> mode,
                                               std::optional<int64_t> installation_id);
+
+  std::vector<GitHubCommentSummary> list_issue_comments(const std::string& repo_full_name,
+                                                          int number,
+                                                          std::optional<AuthMode> mode,
+                                                          std::optional<int64_t> installation_id);
 
   // OAuth helpers for GitHub App /bind verification and /link user attribution
   std::optional<std::string> exchange_oauth_code(const std::string& client_id,

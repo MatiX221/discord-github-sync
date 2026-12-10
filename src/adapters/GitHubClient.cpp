@@ -550,6 +550,49 @@ std::vector<GitHubIssueSummary> GitHubClient::list_issues(const std::string& rep
   return items;
 }
 
+std::vector<GitHubCommentSummary> GitHubClient::list_issue_comments(
+    const std::string& repo_full_name,
+    int number,
+    std::optional<AuthMode> mode,
+    std::optional<int64_t> installation_id) {
+  std::vector<GitHubCommentSummary> comments;
+  for (int page = 1; page <= 10; ++page) {
+    const std::string path = "/repos/" + repo_full_name + "/issues/" + std::to_string(number) +
+                             "/comments?per_page=100&page=" + std::to_string(page);
+    GitHubHttpResult res = request_authed(repo_full_name, path, dpp::m_get, "", mode, installation_id);
+    if (!res.is_success()) {
+      break;
+    }
+    auto parsed = json::parse(res.body, nullptr, false);
+    if (parsed.is_discarded() || !parsed.is_array() || parsed.empty()) {
+      break;
+    }
+
+    for (const auto& item : parsed) {
+      GitHubCommentSummary c;
+      c.comment_id = item.value<int64_t>("id", 0);
+      if (c.comment_id <= 0) {
+        continue;
+      }
+      if (item.contains("body") && item["body"].is_string()) {
+        c.body = item["body"].get<std::string>();
+      }
+      if (item.contains("user") && item["user"].is_object()) {
+        c.author = item["user"].value("login", "unknown");
+        c.author_avatar_url = item["user"].value("avatar_url", "");
+      } else {
+        c.author = "unknown";
+      }
+      c.html_url = item.value("html_url", "");
+      comments.push_back(std::move(c));
+    }
+    if (parsed.size() < 100) {
+      break;
+    }
+  }
+  return comments;
+}
+
 std::optional<std::string> GitHubClient::exchange_oauth_code(const std::string& client_id,
                                                                const std::string& client_secret,
                                                                const std::string& code,

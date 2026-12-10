@@ -118,6 +118,7 @@ private:
                                   const std::string& raw_title);
 
   void enqueue_github_to_discord_issue(const IssueOpenedEvent& ev, const ChannelRoute& route);
+  bool enqueue_github_comment_to_route(const CommentCreatedEvent& ev, const ChannelRoute& route);
 
   const AppConfig& config_;
   ISyncDatabase& db_;

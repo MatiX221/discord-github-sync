@@ -1438,31 +1438,75 @@ void SyncCoordinator::handle_import_command(const dpp::slashcommand_t& event) {
     return;
   }
 
-  int queued = 0;
-  int skipped = 0;
+  int queued_threads = 0;
+  int queued_comments = 0;
+  int skipped_threads = 0;
   for (const auto& item : items) {
     const auto routes = db_.find_active_routes(repo, item.entity_type);
+    if (routes.empty()) {
+      continue;
+    }
+
+    bool any_guild_route = false;
+    for (const auto& route : routes) {
+      if (route.guild_id == guild_id) {
+        any_guild_route = true;
+        break;
+      }
+    }
+    if (!any_guild_route) {
+      continue;
+    }
+
+    const auto comments =
+        github_client_.list_issue_comments(repo, item.number, mode, inst_id);
+
     for (const auto& route : routes) {
       if (route.guild_id != guild_id) {
         continue;
       }
-      if (db_.find_thread_by_issue(repo, item.number, route.forum_channel_id).has_value()) {
-        ++skipped;
-        continue;
-      }
-      IssueOpenedEvent ev;
-      ev.repo_full_name = repo;
-      ev.number = item.number;
-      ev.entity_type = item.entity_type;
-      ev.title = item.title;
-      ev.body = item.body;
-      ev.author = item.author;
-      ev.author_avatar_url = item.author_avatar_url;
-      ev.html_url = item.html_url;
-      ev.labels = item.labels;
-      enqueue_github_to_discord_issue(ev, route);
+      auto existing_th = db_.find_thread_by_issue(repo, item.number, route.forum_channel_id);
+      const bool thread_existed = existing_th.has_value();
 
-      if (item.state == IssueState::Closed) {
+      if (!thread_existed) {
+        IssueOpenedEvent ev;
+        ev.repo_full_name = repo;
+        ev.number = item.number;
+        ev.entity_type = item.entity_type;
+        ev.title = item.title;
+        ev.body = item.body;
+        ev.author = item.author;
+        ev.author_avatar_url = item.author_avatar_url;
+        ev.html_url = item.html_url;
+        ev.labels = item.labels;
+        enqueue_github_to_discord_issue(ev, route);
+        ++queued_threads;
+      } else {
+        ++skipped_threads;
+      }
+
+      int added_for_thread = 0;
+      for (const auto& c : comments) {
+        if (thread_existed &&
+            db_.find_message_by_github_id(existing_th->thread_id, c.comment_id).has_value()) {
+          continue;
+        }
+        CommentCreatedEvent cev;
+        cev.repo_full_name = repo;
+        cev.number = item.number;
+        cev.entity_type = item.entity_type;
+        cev.comment_id = c.comment_id;
+        cev.body = c.body;
+        cev.author = c.author;
+        cev.author_avatar_url = c.author_avatar_url;
+        cev.html_url = c.html_url;
+        if (enqueue_github_comment_to_route(cev, route)) {
+          ++queued_comments;
+          ++added_for_thread;
+        }
+      }
+
+      if (item.state == IssueState::Closed && (!thread_existed || added_for_thread > 0)) {
         json close_payload = {
             {"repo", repo},
             {"number", item.number},
@@ -1474,13 +1518,13 @@ void SyncCoordinator::handle_import_command(const dpp::slashcommand_t& event) {
                                TargetPlatform::Discord, OutboxAction::UpdateDiscordThread,
                                close_payload.dump());
       }
-      ++queued;
     }
   }
 
-  event.edit_original_response(dpp::message("Imported `" + repo + "`: queued `" +
-                                            std::to_string(queued) + "` threads, skipped `" +
-                                            std::to_string(skipped) + "` already synced."));
+  event.edit_original_response(
+      dpp::message("Imported `" + repo + "`: queued `" + std::to_string(queued_threads) +
+                   "` threads and `" + std::to_string(queued_comments) + "` comments (skipped `" +
+                   std::to_string(skipped_threads) + "` existing threads)."));
 }
 
 void SyncCoordinator::handle_help_command(const dpp::slashcommand_t& event) {
@@ -2163,6 +2207,62 @@ void SyncCoordinator::handle_issue_deleted(const IssueDeletedEvent& ev) {
   }
 }
 
+bool SyncCoordinator::enqueue_github_comment_to_route(const CommentCreatedEvent& ev,
+                                                      const ChannelRoute& route) {
+  const auto dup_ref = extract_duplicate_reference(ev.body);
+  if (dup_ref.has_value() && trim_ascii(ev.body) == "Duplicate of #" + std::to_string(*dup_ref)) {
+    if (auto th = db_.find_thread_by_issue(ev.repo_full_name, ev.number, route.forum_channel_id);
+        th.has_value() && th->state == IssueState::Closed) {
+      // Avoid duplicating the system notice already posted by `/mark duplicate` on Discord.
+      return false;
+    }
+  }
+
+  const std::string translated =
+      MarkdownTranslator::github_to_discord(ev.body, GitHubToDiscordContext{ev.repo_full_name});
+  const auto chunks = MarkdownTranslator::split_for_discord(
+      translated.empty() ? "*Empty comment.*" : translated);
+
+  std::string dup_thread_suffix;
+  if (dup_ref.has_value()) {
+    if (auto target_th =
+            db_.find_thread_by_issue(ev.repo_full_name, *dup_ref, route.forum_channel_id)) {
+      dup_thread_suffix = "\n→ Duplicate thread: <#" + std::to_string(target_th->thread_id) + ">";
+    } else {
+      for (const auto& cand : db_.find_threads_by_issue(ev.repo_full_name, *dup_ref)) {
+        if (cand.guild_id == route.guild_id) {
+          dup_thread_suffix = "\n→ Duplicate thread: <#" + std::to_string(cand.thread_id) + ">";
+          break;
+        }
+      }
+    }
+  }
+
+  for (std::size_t idx = 0; idx < chunks.size(); ++idx) {
+    std::string content = chunks[idx];
+    if (!dup_thread_suffix.empty() && idx + 1 == chunks.size() &&
+        content.size() + dup_thread_suffix.size() <= 1950) {
+      content += dup_thread_suffix;
+    }
+    json payload = {
+        {"repo", ev.repo_full_name},
+        {"number", ev.number},
+        {"forum_channel_id", route.forum_channel_id},
+        {"content", content},
+        {"author", ev.author},
+        {"author_avatar_url", ev.author_avatar_url},
+        {"content_hash", MarkdownTranslator::content_hash(content)},
+    };
+    if (idx == 0) {
+      payload["github_comment_id"] = ev.comment_id;
+    }
+    outbox_worker_.enqueue(
+        github_ordering_key(ev.repo_full_name, ev.number, route.forum_channel_id),
+        TargetPlatform::Discord, OutboxAction::PostDiscordMessage, payload.dump());
+  }
+  return true;
+}
+
 void SyncCoordinator::handle_comment_created(const CommentCreatedEvent& ev) {
   const std::string inflight_key = ev.repo_full_name + "#" + std::to_string(ev.number);
   {
@@ -2176,59 +2276,9 @@ void SyncCoordinator::handle_comment_created(const CommentCreatedEvent& ev) {
     return;
   }
 
-  const auto dup_ref = extract_duplicate_reference(ev.body);
   const auto routes = db_.find_active_routes(ev.repo_full_name, ev.entity_type);
-  const std::string translated =
-      MarkdownTranslator::github_to_discord(ev.body, GitHubToDiscordContext{ev.repo_full_name});
-  const auto chunks = MarkdownTranslator::split_for_discord(
-      translated.empty() ? "*Empty comment.*" : translated);
-
   for (const auto& route : routes) {
-    if (dup_ref.has_value() && trim_ascii(ev.body) == "Duplicate of #" + std::to_string(*dup_ref)) {
-      if (auto th = db_.find_thread_by_issue(ev.repo_full_name, ev.number, route.forum_channel_id);
-          th.has_value() && th->state == IssueState::Closed) {
-        // Avoid duplicating the system notice already posted by `/mark duplicate` on Discord.
-        continue;
-      }
-    }
-
-    std::string dup_thread_suffix;
-    if (dup_ref.has_value()) {
-      if (auto target_th =
-              db_.find_thread_by_issue(ev.repo_full_name, *dup_ref, route.forum_channel_id)) {
-        dup_thread_suffix = "\n→ Duplicate thread: <#" + std::to_string(target_th->thread_id) + ">";
-      } else {
-        for (const auto& cand : db_.find_threads_by_issue(ev.repo_full_name, *dup_ref)) {
-          if (cand.guild_id == route.guild_id) {
-            dup_thread_suffix = "\n→ Duplicate thread: <#" + std::to_string(cand.thread_id) + ">";
-            break;
-          }
-        }
-      }
-    }
-
-    for (std::size_t idx = 0; idx < chunks.size(); ++idx) {
-      std::string content = chunks[idx];
-      if (!dup_thread_suffix.empty() && idx + 1 == chunks.size() &&
-          content.size() + dup_thread_suffix.size() <= 1950) {
-        content += dup_thread_suffix;
-      }
-      json payload = {
-          {"repo", ev.repo_full_name},
-          {"number", ev.number},
-          {"forum_channel_id", route.forum_channel_id},
-          {"content", content},
-          {"author", ev.author},
-          {"author_avatar_url", ev.author_avatar_url},
-          {"content_hash", MarkdownTranslator::content_hash(content)},
-      };
-      if (idx == 0) {
-        payload["github_comment_id"] = ev.comment_id;
-      }
-      outbox_worker_.enqueue(
-          github_ordering_key(ev.repo_full_name, ev.number, route.forum_channel_id),
-          TargetPlatform::Discord, OutboxAction::PostDiscordMessage, payload.dump());
-    }
+    enqueue_github_comment_to_route(ev, route);
   }
 }
 
