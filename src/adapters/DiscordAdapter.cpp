@@ -552,7 +552,8 @@ DiscordMessageResult DiscordAdapter::execute_webhook_in_thread(const ForumWebhoo
                                                                uint64_t thread_id,
                                                                const std::string& content,
                                                                const std::string& username,
-                                                               const std::string& avatar_url) {
+                                                               const std::string& avatar_url,
+                                                               const std::string& embed_image_url) {
   json payload = {
       {"content", content},
       {"username", sanitize_webhook_username(username)},
@@ -560,6 +561,9 @@ DiscordMessageResult DiscordAdapter::execute_webhook_in_thread(const ForumWebhoo
   };
   if (!avatar_url.empty()) {
     payload["avatar_url"] = avatar_url;
+  }
+  if (!embed_image_url.empty()) {
+    payload["embeds"] = json::array({{{"image", {{"url", embed_image_url}}}}});
   }
 
   const std::string url = "https://discord.com/api/v10/webhooks/" +
@@ -613,11 +617,15 @@ DiscordMessageResult DiscordAdapter::execute_webhook_in_thread(const ForumWebhoo
 DiscordSimpleResult DiscordAdapter::edit_webhook_message_in_thread(const ForumWebhook& webhook,
                                                                    uint64_t thread_id,
                                                                    uint64_t message_id,
-                                                                   const std::string& content) {
+                                                                   const std::string& content,
+                                                                   const std::string& embed_image_url) {
   json payload = {
       {"content", content},
       {"allowed_mentions", {{"parse", json::array()}}},
   };
+  if (!embed_image_url.empty()) {
+    payload["embeds"] = json::array({{{"image", {{"url", embed_image_url}}}}});
+  }
   const std::string url = "https://discord.com/api/v10/webhooks/" +
                           std::to_string(webhook.webhook_id) + "/" + webhook.webhook_token +
                           "/messages/" + std::to_string(message_id) +

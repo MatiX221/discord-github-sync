@@ -127,12 +127,14 @@ public:
                                                  uint64_t thread_id,
                                                  const std::string& content,
                                                  const std::string& username,
-                                                 const std::string& avatar_url);
+                                                 const std::string& avatar_url,
+                                                 const std::string& embed_image_url = "");
 
   DiscordSimpleResult edit_webhook_message_in_thread(const ForumWebhook& webhook,
                                                      uint64_t thread_id,
                                                      uint64_t message_id,
-                                                     const std::string& content);
+                                                     const std::string& content,
+                                                     const std::string& embed_image_url = "");
 
   DiscordSimpleResult delete_webhook_message_in_thread(const ForumWebhook& webhook,
                                                        uint64_t thread_id,

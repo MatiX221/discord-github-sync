@@ -28,6 +28,11 @@ struct GitHubToDiscordContext {
   std::string repo_full_name;
 };
 
+struct DiscordMessageSegment {
+  std::string text;
+  std::string image_url;
+};
+
 class MarkdownTranslator {
 public:
   static constexpr std::size_t kDefaultDiscordChunkLimit = 1950;
@@ -38,6 +43,11 @@ public:
 
   static std::string github_to_discord(std::string_view markdown,
                                        const GitHubToDiscordContext& ctx = {});
+
+  static std::vector<DiscordMessageSegment> split_github_to_discord_segments(
+      std::string_view markdown,
+      const GitHubToDiscordContext& ctx = {},
+      std::size_t max_len = kDefaultDiscordChunkLimit);
 
   static std::vector<std::string> split_for_discord(
       std::string_view text,

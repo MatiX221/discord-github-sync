@@ -181,7 +181,125 @@ std::string translate_discord_prose(std::string_view text, const DiscordToGitHub
   return out;
 }
 
-std::string translate_github_prose(std::string_view text, const GitHubToDiscordContext& ctx) {
+std::string trim_whitespace(std::string_view sv) {
+  std::size_t s = 0;
+  while (s < sv.size() && (sv[s] == ' ' || sv[s] == '\t' || sv[s] == '\r' || sv[s] == '\n')) {
+    ++s;
+  }
+  std::size_t e = sv.size();
+  while (e > s && (sv[e - 1] == ' ' || sv[e - 1] == '\t' || sv[e - 1] == '\r' || sv[e - 1] == '\n')) {
+    --e;
+  }
+  return std::string(sv.substr(s, e - s));
+}
+
+std::optional<std::string> extract_html_attribute(std::string_view tag, std::string_view attr) {
+  for (std::size_t i = 0; i < tag.size(); ++i) {
+    if (i == 0 || !std::isspace(static_cast<unsigned char>(tag[i - 1]))) {
+      continue;
+    }
+    if (!starts_with_icase(tag.substr(i), attr)) {
+      continue;
+    }
+    std::size_t pos = i + attr.size();
+    while (pos < tag.size() && std::isspace(static_cast<unsigned char>(tag[pos]))) {
+      ++pos;
+    }
+    if (pos >= tag.size() || tag[pos] != '=') {
+      continue;
+    }
+    ++pos;
+    while (pos < tag.size() && std::isspace(static_cast<unsigned char>(tag[pos]))) {
+      ++pos;
+    }
+    if (pos >= tag.size()) {
+      return std::nullopt;
+    }
+    if (tag[pos] == '"' || tag[pos] == '\'') {
+      const char quote = tag[pos++];
+      const std::size_t end = tag.find(quote, pos);
+      if (end != std::string_view::npos) {
+        return trim_whitespace(tag.substr(pos, end - pos));
+      }
+      return std::nullopt;
+    }
+    const std::size_t start = pos;
+    while (pos < tag.size() && !std::isspace(static_cast<unsigned char>(tag[pos])) &&
+           tag[pos] != '>' && tag[pos] != '/') {
+      ++pos;
+    }
+    return trim_whitespace(tag.substr(start, pos - start));
+  }
+  return std::nullopt;
+}
+
+std::string resolve_github_media_url(std::string_view raw_url, const GitHubToDiscordContext& ctx) {
+  std::string url = trim_whitespace(raw_url);
+  if (url.empty()) {
+    return "";
+  }
+  if (starts_with_icase(url, "http://") || starts_with_icase(url, "https://")) {
+    return url;
+  }
+  if (!ctx.repo_full_name.empty() && !starts_with(url, "#") && !starts_with_icase(url, "mailto:")) {
+    while (starts_with(url, "./")) {
+      url.erase(0, 2);
+    }
+    if (starts_with(url, "/")) {
+      url.erase(0, 1);
+    }
+    return "https://github.com/" + ctx.repo_full_name + "/raw/HEAD/" + url;
+  }
+  return "";
+}
+
+struct ImageMatch {
+  std::size_t length = 0;
+  std::string url;
+};
+
+std::optional<ImageMatch> match_github_image_at(std::string_view rest,
+                                                const GitHubToDiscordContext& ctx) {
+  if (starts_with_icase(rest, "<img") &&
+      (rest.size() == 4 || std::isspace(static_cast<unsigned char>(rest[4])))) {
+    const std::size_t gt = rest.find('>');
+    if (gt != std::string_view::npos) {
+      const std::string_view tag = rest.substr(0, gt + 1);
+      if (auto src = extract_html_attribute(tag, "src")) {
+        std::string resolved = resolve_github_media_url(*src, ctx);
+        if (!resolved.empty()) {
+          return ImageMatch{gt + 1, std::move(resolved)};
+        }
+      }
+    }
+  }
+  if (starts_with(rest, "![")) {
+    const std::size_t close_bracket = rest.find("](", 2);
+    const std::size_t nl = rest.find('\n');
+    if (close_bracket != std::string_view::npos &&
+        (nl == std::string_view::npos || close_bracket < nl)) {
+      const std::size_t close_paren = rest.find(')', close_bracket + 2);
+      if (close_paren != std::string_view::npos &&
+          (nl == std::string_view::npos || close_paren < nl)) {
+        std::string_view raw_url = rest.substr(close_bracket + 2, close_paren - (close_bracket + 2));
+        // Strip optional title after whitespace inside ![](url "title")
+        const std::size_t sp = raw_url.find(' ');
+        if (sp != std::string_view::npos) {
+          raw_url = raw_url.substr(0, sp);
+        }
+        std::string resolved = resolve_github_media_url(raw_url, ctx);
+        if (!resolved.empty()) {
+          return ImageMatch{close_paren + 1, std::move(resolved)};
+        }
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+std::string translate_github_prose(std::string_view text,
+                                   const GitHubToDiscordContext& ctx,
+                                   bool inline_image_urls = true) {
   std::string stage;
   stage.reserve(text.size());
   for (std::size_t i = 0; i < text.size();) {
@@ -193,6 +311,19 @@ std::string translate_github_prose(std::string_view text, const GitHubToDiscordC
       std::size_t end = text.find("-->", i + 4);
       if (end != std::string_view::npos) {
         i = end + 3;
+        continue;
+      }
+    }
+    if (inline_image_urls) {
+      if (auto img = match_github_image_at(text.substr(i), ctx)) {
+        if (!stage.empty() && stage.back() != '\n') {
+          stage.push_back('\n');
+        }
+        stage += img->url;
+        i += img->length;
+        if (i < text.size() && text[i] != '\n') {
+          stage.push_back('\n');
+        }
         continue;
       }
     }
@@ -380,13 +511,87 @@ std::string MarkdownTranslator::github_to_discord(std::string_view markdown,
     if (seg.is_code) {
       out += seg.text;
     } else {
-      out += translate_github_prose(seg.text, ctx);
+      out += translate_github_prose(seg.text, ctx, true);
     }
   }
   while (!out.empty() && out.back() == '\n') {
     out.pop_back();
   }
   return out;
+}
+
+std::vector<DiscordMessageSegment> MarkdownTranslator::split_github_to_discord_segments(
+    std::string_view markdown,
+    const GitHubToDiscordContext& ctx,
+    std::size_t max_len) {
+  struct RawPiece {
+    bool is_image = false;
+    std::string value;
+  };
+  std::vector<RawPiece> pieces;
+  std::string text_acc;
+
+  auto flush_text = [&]() {
+    std::string trimmed = trim_whitespace(text_acc);
+    text_acc.clear();
+    if (!trimmed.empty()) {
+      if (!pieces.empty() && !pieces.back().is_image) {
+        pieces.back().value += "\n" + trimmed;
+      } else {
+        pieces.push_back(RawPiece{false, std::move(trimmed)});
+      }
+    }
+  };
+
+  for (const auto& seg : tokenize_code_segments(markdown)) {
+    if (seg.is_code) {
+      text_acc += seg.text;
+      continue;
+    }
+    std::string prose_buf;
+    for (std::size_t i = 0; i < seg.text.size();) {
+      if (auto img = match_github_image_at(std::string_view(seg.text).substr(i), ctx)) {
+        if (!prose_buf.empty()) {
+          text_acc += translate_github_prose(prose_buf, ctx, false);
+          prose_buf.clear();
+        }
+        flush_text();
+        pieces.push_back(RawPiece{true, std::move(img->url)});
+        i += img->length;
+        continue;
+      }
+      prose_buf.push_back(seg.text[i]);
+      ++i;
+    }
+    if (!prose_buf.empty()) {
+      text_acc += translate_github_prose(prose_buf, ctx, false);
+    }
+  }
+  flush_text();
+
+  if (pieces.empty()) {
+    return {DiscordMessageSegment{"*Empty comment.*", ""}};
+  }
+
+  // Coalesce into ordered Discord message segments:
+  // - Image before text stays as its own leading segment (rendered before text!)
+  // - Image directly following text attaches to the last text chunk as an embed image
+  std::vector<DiscordMessageSegment> result;
+  for (std::size_t idx = 0; idx < pieces.size(); ++idx) {
+    if (pieces[idx].is_image) {
+      if (!result.empty() && result.back().image_url.empty()) {
+        result.back().image_url = pieces[idx].value;
+      } else {
+        result.push_back(DiscordMessageSegment{"", pieces[idx].value});
+      }
+    } else {
+      for (auto& chunk : split_for_discord(pieces[idx].value, max_len)) {
+        result.push_back(DiscordMessageSegment{std::move(chunk), ""});
+      }
+    }
+  }
+
+  return result;
 }
 
 std::vector<std::string> MarkdownTranslator::split_for_discord(std::string_view text,
