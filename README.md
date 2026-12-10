@@ -1,1 +1,279 @@
-# discord-github-sync
+# Discord Github Sync
+
+A native C++20 daemon built with [D++](https://github.com/brainboxdotcc/DPP) that synchronizes GitHub Issues and Pull Requests bidirectionally with Discord Forum channels across multiple Discord servers and repositories.
+
+| Project detail | Information |
+| --- | --- |
+| **Language** | C++20 (`D++ v10.1.7`, `cpp-httplib v0.26.0`, SQLite3, OpenSSL) |
+| **License** | [GPL-3.0](./LICENSE) |
+| **Author** | [MatiX221](https://github.com/MatiX221) |
+| **Deployment** | Multi-stage [Dockerfile](./Dockerfile) + [compose.yaml](./compose.yaml) |
+| **Storage** | Persistent SQLite (WAL mode) via `ISyncDatabase` |
+
+> **First setup:** Discord Forum channels require **Message Content Intent** for live message syncing, and `/bind` requires either a **GitHub App** configuration or a **Personal Access Token (`GITHUB_PAT`)**.
+
+---
+
+## Contents
+
+- [discord-github-sync](#discord-github-sync)
+  - [Contents](#contents)
+  - [Features](#features)
+    - [Feature notes](#feature-notes)
+  - [Prerequisites](#prerequisites)
+    - [1. Discord Bot Setup](#1-discord-bot-setup)
+    - [2. GitHub Authentication Setup](#2-github-authentication-setup)
+  - [Environment Variables](#environment-variables)
+  - [Bot Commands](#bot-commands)
+  - [How Sync & Outage Recovery Work](#how-sync--outage-recovery-work)
+  - [Installation & Deployment](#installation--deployment)
+    - [Using Docker Compose (Recommended)](#using-docker-compose-recommended)
+    - [Using Standalone Docker](#using-standalone-docker)
+    - [Reverse Proxy Configuration](#reverse-proxy-configuration)
+    - [Building Locally (CMake)](#building-locally-cmake)
+  - [Troubleshooting](#troubleshooting)
+  - [Architecture Overview](#architecture-overview)
+  - [License](#license)
+
+---
+
+## Features
+
+| Feature | What it does |
+| --- | --- |
+| **True Bidirectional Creation** | Opening a GitHub Issue/PR opens a Discord Forum thread; creating a Discord Forum post (or running `/create`) opens a GitHub Issue. |
+| **Independent Issue & PR Routing** | Route Issues and Pull Requests to the same Forum channel, two separate Forums, or enable only one entity type per repository. |
+| **Multi-Server & Multi-Repo** | Bind multiple GitHub repositories across multiple Discord guilds in one lightweight native process. |
+| **Hybrid GitHub Auth (App + PAT)** | Supports centralized GitHub App JWT installation tokens (with OAuth `/bind` ownership checks) alongside host PAT mode. |
+| **User Attribution (`/link` + Webhooks)** | GitHub comments mirror to Discord via channel webhooks with the author's GitHub username and avatar; Discord replies post under the user's linked GitHub OAuth account (falling back to attribution header if unlinked). |
+| **Edit, Delete & State Mirroring** | Editing or deleting messages/comments, closing/reopening (`/close`, `/reopen`, or archiving/unarchiving threads), and title renames sync in both directions. |
+| **Workflow & Label Sync (`/mark`)** | Syncs GitHub labels with Discord Forum tags (auto-creating missing tags up to Discord's 20-tag forum limit) and adds workflow helpers (`todo`, `in progress`, `in review`, `duplicate`). |
+| **Rich Formatting & Image Ordering** | Translates Discord and GitHub Markdown (`\|\|spoilers\|\|` ↔ `<details>`, mentions, task lists, relative repo URLs, HTML `<img>` blocks, code blocks) and splits oversized content safely. |
+| **Durable FIFO Outbox Queue** | Persists outbound API operations in SQLite `outbox_jobs` with per-key ordering, rate-limit `Retry-After` handling, and exponential backoff. |
+| **Incremental Outage Recovery** | Automatically catches up missed GitHub events (`?since=`) and Discord messages/thread updates (`after=`) on startup, reconnect, and every 5 minutes without bulk-importing old repo history. |
+
+### Feature notes
+
+- **Shared vs. Separate Forums:** If Issues and PRs share the same Forum channel, thread titles are prefixed `[Issue #12]` and `[PR #15]` (otherwise `[#12]`). Creating a manual thread inside a PR-only Forum automatically notices and archives the thread since PRs require a Git branch on GitHub.
+- **Duplicate Marking:** Running `/mark status:duplicate duplicate_of:<issue|#thread>` closes the issue with `state_reason: "duplicate"`, posts a clickable `Duplicate of #...` link on GitHub, and posts a clickable `<#thread_id>` reference in Discord.
+- **Permission Checks:** Destructive/admin commands (`/bind`, `/unbind`, `/status`, `/import`) require `Manage Server` (`MANAGE_GUILD`). Thread workflow commands (`/mark`, `/close`, `/reopen`) allow the original thread/issue creator or users with `Manage Threads`.
+
+---
+
+## Prerequisites
+
+### 1. Discord Bot Setup
+
+In the [Discord Developer Portal](https://discord.com/developers/applications):
+
+1. Create an application and copy the **Bot Token** (`DISCORD_TOKEN`).
+2. Under **Bot → Privileged Gateway Intents**, enable **Message Content Intent** (required for reading plain messages in Forum threads).
+3. Invite the bot to your server with the `bot` and `applications.commands` scopes and these permissions:
+   - **Manage Channels** & **View Channels**
+   - **Manage Webhooks** *(for author-attributed GitHub → Discord messages and inline images)*
+   - **Send Messages** & **Send Messages in Threads**
+   - **Create Public Threads** & **Manage Threads**
+   - **Manage Messages** & **Read Message History**
+   - **Embed Links**
+
+### 2. GitHub Authentication Setup
+
+You can configure a **GitHub App**, a **PAT**, or **both** simultaneously:
+
+#### Option A: GitHub App (Recommended for multi-server hosting & `/link`)
+
+1. Create a GitHub App in **GitHub Settings → Developer settings → GitHub Apps**.
+2. Set:
+   - **Callback URL:** `https://your-domain.example/oauth/callback`
+   - **Webhook URL:** `https://your-domain.example/webhook`
+   - **Webhook Secret:** random secret matching `GITHUB_WEBHOOK_SECRET`
+3. Grant **Repository permissions**:
+   - **Issues:** Read & write
+   - **Pull requests:** Read & write
+   - **Metadata:** Read-only
+4. Subscribe to events: `Issues`, `Issue comment`, `Pull request`, `Installation`, and `Installation repositories`.
+5. Generate and download the **Private Key (`.pem`)**, copy the **App ID**, **Client ID**, and **Client Secret**, and install the App on your target repositories.
+
+#### Option B: Personal Access Token (Quick private setup)
+
+1. Generate a fine-grained PAT (`GITHUB_PAT`) with **Issues (Read & write)** and **Pull requests (Read & write)** permissions on your target repositories.
+2. Add a webhook in each repository (`https://your-domain.example/webhook`, Content type `application/json`, Secret matching `GITHUB_WEBHOOK_SECRET`, triggering on **Issues**, **Issue comments**, and **Pull requests**).
+
+---
+
+## Environment Variables
+
+Copy [`.env.example`](./.env.example) to `.env` and fill in your values. Startup fails immediately with a clear error if any required variable is missing or malformed.
+
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `DISCORD_TOKEN` | **Yes** | — | Discord bot gateway/REST token. |
+| `GITHUB_WEBHOOK_SECRET` | **Yes** | — | Shared secret used to verify `X-Hub-Signature-256` HMAC signatures. |
+| `PORT` | No | `8080` | TCP port for the embedded HTTP server (`/webhook`, `/oauth/callback`, `/health`). |
+| `WEBHOOK_HOST` | No | `0.0.0.0` | Listen address for the embedded HTTP server. |
+| `DB_URI` | No | `/data/sync.db` | SQLite database file path (also honors legacy `DB_PATH` if `DB_URI` is unset). |
+| `DB_DRIVER` | No | `auto` | Storage backend selector (`auto` or `sqlite`). |
+| `OUTBOX_MAX_RETRIES` | No | `10` | Maximum delivery attempts per queued outbox job before halting that thread's queue. |
+| `GITHUB_PAT` | Conditional | `""` | GitHub Personal Access Token for PAT auth mode. Required if GitHub App credentials are not set. |
+| `GITHUB_APP_ID` | Conditional | `""` | Numeric GitHub App ID. |
+| `GITHUB_APP_PRIVATE_KEY_PATH` | Conditional | `""` | Path inside the container/host to the GitHub App `.pem` private key (e.g. `/data/github-app.pem`). |
+| `GITHUB_CLIENT_ID` | Conditional | `""` | GitHub App OAuth Client ID (used for `/bind` ownership verification and `/link`). |
+| `GITHUB_CLIENT_SECRET` | Conditional | `""` | GitHub App OAuth Client Secret. |
+| `PUBLIC_BASE_URL` | Conditional | `""` | Public HTTPS URL of this bot without trailing slash (e.g. `https://sync.example.com`). Required when GitHub App mode is configured. |
+
+---
+
+## Bot Commands
+
+When a Discord server has only **one** bound repository, `repo` options are automatically resolved (and omitted options offer live autocomplete).
+
+| Command | Options | Permissions | Description |
+| --- | --- | --- | --- |
+| `/bind` | `repo`, `[issues_channel]`, `[prs_channel]`, `[auth]` | `Manage Server` | Links a GitHub `owner/repo` to Forum channel(s). App mode sends an ephemeral OAuth verification link; PAT mode verifies host token write access directly. |
+| `/unbind` | `[repo]`, `[target: all \| issues \| prs]` | `Manage Server` | Disables or removes Issues, PRs, or all routing for a repository. |
+| `/link` | `[action: connect \| status \| unlink]` | Everyone | Connects your GitHub account via OAuth so your Discord issues and replies post natively under your GitHub profile. |
+| `/create` | `title`, `[body]`, `[status]`, `[repo]` | Everyone | Opens a new GitHub Issue and creates its paired Discord Forum thread (response stays ephemeral to you). |
+| `/mark` | `status`, `[target]`, `[duplicate_of]`, `[repo]` | Creator or `Manage Threads` | Updates workflow label (`todo`, `in progress`, `in review`) or closes as `duplicate` with cross-linked Discord thread notice. |
+| `/close` | `[reason: completed \| not_planned \| duplicate]` | Creator or `Manage Threads` | Closes the linked GitHub Issue/PR and archives/locks the Discord thread. |
+| `/reopen` | — | Creator or `Manage Threads` | Reopens the linked GitHub Issue/PR and unarchives/unlocks the Discord thread. |
+| `/status` | — | `Manage Server` | Displays bound repositories, Forum routes, auth configuration health, pending/failed outbox counts, and recent job errors. |
+| `/import` | `[repo]`, `[state: open \| closed \| all]`, `[limit]` | `Manage Server` | Backfills up to 100 existing Issues/PRs (and their missing comments) into the bound Forum channels. |
+| `/help` | `[command]` | Everyone | Shows ephemeral command usage and setup notes. |
+
+---
+
+## How Sync & Outage Recovery Work
+
+- **Echo-Loop Prevention:** Every outgoing sync updates SQLite (`synced_threads`, `synced_messages`, `content_hash`) before dispatching the remote API call, ignoring bot/webhook echoes and unchanged updates.
+- **Persistent Outbox:** Outbound Discord and GitHub API calls are serialized per ordering key in `outbox_jobs`, surviving restarts and backing off automatically on HTTP `429` or `5xx` outages.
+- **Incremental Recovery (No Blind Full Import):**
+  - Newly bound repos seed `sync_checkpoints.last_github_synced_at` to the current time so historical issues are not flooded into Discord unless `/import` is explicitly run.
+  - On startup, Discord Gateway reconnect (`on_ready`), and every **5 minutes**, the coordinator checks GitHub `issues?state=all&since=...` and `issues/comments?since=...` (minus a 60-second safety overlap) and polls open Discord threads via `messages_get(..., after=last_discord_message_id)` plus `threads_get_active` to catch up anything missed while offline.
+  - Note: GitHub's `since=` endpoints recover missed creations, edits, label updates, and closures, while permanently deleted GitHub comments require the live `issue_comment` (`deleted`) webhook.
+
+---
+
+## Installation & Deployment
+
+### Using Docker Compose (Recommended)
+
+1. Prepare configuration and data directory (the container runs as unprivileged user `syncbot`, UID/GID `10001`):
+
+   ```bash
+   cp .env.example .env
+   mkdir -p data
+   # If using GitHub App mode, place your private key in ./data/github-app.pem
+   # Ensure UID 10001 can read/write ./data on Linux hosts:
+   chown -R 10001:10001 data
+   ```
+
+2. Edit `.env` with your tokens, secret, and auth settings, then build and start with [compose.yaml](./compose.yaml):
+
+   ```bash
+   docker compose up -d --build
+   ```
+
+3. View logs or stop cleanly (traps `SIGTERM` to flush active requests and checkpoint SQLite WAL):
+
+   ```bash
+   docker compose logs -f
+   docker compose down
+   ```
+
+> **Note:** Mount the entire `/data` directory rather than mounting `sync.db` as a single file, so SQLite WAL sidecar files (`sync.db-wal`, `sync.db-shm`) persist safely.
+
+### Using Standalone Docker
+
+```bash
+docker build -t discord-github-sync:latest .
+
+docker run -d \
+  --name discord-github-sync \
+  --restart unless-stopped \
+  --env-file .env \
+  -p 8080:8080 \
+  -v "$(pwd)/data:/data" \
+  discord-github-sync:latest
+```
+
+### Reverse Proxy Configuration
+
+Run the container behind a TLS reverse proxy (such as Caddy or Nginx) on your server and set `PUBLIC_BASE_URL` to your external HTTPS URL:
+
+**Caddy example:**
+
+```caddyfile
+sync.example.com {
+  reverse_proxy 127.0.0.1:8080
+}
+```
+
+**Nginx example:**
+
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name sync.example.com;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+```
+
+Endpoints exposed by the HTTP server:
+
+- `POST /webhook` — GitHub webhook receiver (`X-Hub-Signature-256` validated)
+- `GET /oauth/callback` — GitHub App `/bind` ownership verification & `/link` callback
+- `GET /health` and `GET /healthz` — Returns `200 {"status":"ok"}`
+
+### Building Locally (CMake)
+
+Dependencies required on Linux/MSYS2/Windows: C++20 compiler (`g++` / `clang++` / `MSVC`), CMake `>= 3.22`, OpenSSL, and SQLite3 (`D++` and `cpp-httplib` are automatically fetched via `FetchContent` if not installed locally).
+
+```bash
+# Development build (-O0, debug symbols)
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+cmake --build build --target discord-github-sync -j
+
+# Production build (-O2, LTO)
+cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release -DENABLE_LTO=ON
+cmake --build build-release --target discord-github-sync -j
+```
+
+---
+
+## Troubleshooting
+
+| Problem | What to check |
+| --- | --- |
+| **`401 invalid signature` on `/webhook`** | Ensure `GITHUB_WEBHOOK_SECRET` in `.env` matches the secret configured on your GitHub App (and/or repository webhook) with no extra whitespace. |
+| **`401: Unauthorized` from Discord on startup** | Verify `DISCORD_TOKEN` is the Bot Token from the Discord Developer Portal (not the OAuth Client Secret). |
+| **Discord replies do not sync to GitHub** | Enable **Message Content Intent** under **Bot → Privileged Gateway Intents** in the Discord Developer Portal and verify the bot has thread read/write permissions. |
+| **Permission error opening `/data/sync.db` in Docker** | Make sure the host `./data` directory is owned/writable by UID/GID `10001` (`chown -R 10001:10001 data`). |
+| **`/bind` says GitHub App installation not found** | Ensure the App is installed on that exact `owner/repo` and wait a moment or check `GITHUB_APP_ID` + `GITHUB_APP_PRIVATE_KEY_PATH`. |
+| **Outbox queue halted (`failed > 0` in `/status`)** | Inspect `/status` in Discord or container stdout/stderr logs for the exact HTTP error (for example missing repo permissions or deleted channel). |
+
+---
+
+## Architecture Overview
+
+```text
+src/
+├── main.cpp                  # Entrypoint, signal handling, lifecycle wiring
+├── config/                   # Typed env loader (AppConfig, ConfigLoader)
+├── models/                   # Domain types, routes, outbox actions, enum codecs
+├── storage/                  # ISyncDatabase interface, DatabaseFactory, SqliteSyncDatabase
+├── auth/                     # PAT, RS256 JWT GitHub App auth, HybridAuthProvider, HMAC check
+├── adapters/                 # DiscordAdapter (D++), GitHubClient, WebhookServer (cpp-httplib)
+└── sync/                     # SyncCoordinator, OutboxWorker, MarkdownTranslator, TagSyncMapper
+```
+
+---
+
+## License
+
+Released under the [GPL-3.0](./LICENSE) license.
