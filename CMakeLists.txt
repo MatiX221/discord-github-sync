@@ -108,6 +108,57 @@ if(SYNC_LIB_SOURCES)
       endif()
       target_link_libraries(sync_bot_lib PUBLIC sqlite3_local)
     endif()
+
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+      pkg_check_modules(MARIADB_PKG QUIET IMPORTED_TARGET libmariadb)
+      if(NOT MARIADB_PKG_FOUND)
+        pkg_check_modules(MARIADB_PKG QUIET IMPORTED_TARGET mariadb)
+      endif()
+    endif()
+
+    if(MARIADB_PKG_FOUND)
+      target_link_libraries(sync_bot_lib PUBLIC PkgConfig::MARIADB_PKG)
+    else()
+      find_path(MYSQL_CLIENT_INCLUDE_DIR
+        NAMES mysql.h
+        PATH_SUFFIXES mariadb mysql
+      )
+      find_library(MYSQL_CLIENT_LIBRARY
+        NAMES mariadb mariadbclient libmariadb mysqlclient
+      )
+      if(MYSQL_CLIENT_INCLUDE_DIR AND MYSQL_CLIENT_LIBRARY)
+        target_include_directories(sync_bot_lib PUBLIC "${MYSQL_CLIENT_INCLUDE_DIR}")
+        target_link_libraries(sync_bot_lib PUBLIC "${MYSQL_CLIENT_LIBRARY}")
+      else()
+        find_package(ZLIB REQUIRED)
+        find_package(OpenSSL REQUIRED)
+        include(FetchContent)
+        set(WITH_UNIT_TESTS OFF CACHE BOOL "" FORCE)
+        set(WITH_CURL OFF CACHE BOOL "" FORCE)
+        set(WITH_DOCS OFF CACHE BOOL "" FORCE)
+        set(WITH_SSL "OPENSSL" CACHE STRING "" FORCE)
+        set(WITH_EXTERNAL_ZLIB ON CACHE BOOL "" FORCE)
+        set(INSTALL_PLUGINDIR "lib/mariadb/plugin" CACHE STRING "" FORCE)
+        set(CLIENT_PLUGIN_DIALOG "STATIC" CACHE STRING "" FORCE)
+        set(CLIENT_PLUGIN_CLIENT_ED25519 "STATIC" CACHE STRING "" FORCE)
+        set(CLIENT_PLUGIN_CACHING_SHA2_PASSWORD "STATIC" CACHE STRING "" FORCE)
+        set(CLIENT_PLUGIN_SHA256_PASSWORD "STATIC" CACHE STRING "" FORCE)
+        set(CLIENT_PLUGIN_MYSQL_CLEAR_PASSWORD "STATIC" CACHE STRING "" FORCE)
+        FetchContent_Declare(
+          mariadb_connector_c
+          GIT_REPOSITORY https://github.com/mariadb-corporation/mariadb-connector-c.git
+          GIT_TAG v3.4.9
+          GIT_SHALLOW TRUE
+        )
+        FetchContent_MakeAvailable(mariadb_connector_c)
+        target_include_directories(sync_bot_lib PUBLIC
+          "${mariadb_connector_c_SOURCE_DIR}/include"
+          "${mariadb_connector_c_BINARY_DIR}/include"
+        )
+        target_link_libraries(sync_bot_lib PUBLIC mariadbclient)
+      endif()
+    endif()
   endif()
 
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/auth")

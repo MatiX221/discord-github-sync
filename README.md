@@ -4,11 +4,11 @@ A native C++20 daemon built with [D++](https://github.com/brainboxdotcc/DPP) tha
 
 | Project detail | Information |
 | --- | --- |
-| **Language** | C++20 (`D++ v10.1.7`, `cpp-httplib v0.26.0`, SQLite3, OpenSSL) |
+| **Language** | C++20 (`D++ v10.1.7`, `cpp-httplib v0.26.0`, SQLite3, MariaDB/MySQL C client, OpenSSL) |
 | **License** | [GPL-3.0](./LICENSE) |
 | **Author** | [MatiX221](https://github.com/MatiX221) |
 | **Deployment** | Multi-stage [Dockerfile](./Dockerfile) + [compose.yaml](./compose.yaml) |
-| **Storage** | Persistent SQLite (WAL mode) via `ISyncDatabase` |
+| **Storage** | Persistent SQLite (WAL mode) or MySQL / MariaDB via `ISyncDatabase` |
 
 > **First setup:** Discord Forum channels require **Message Content Intent** for live message syncing, and `/bind` requires either a **GitHub App** configuration or a **Personal Access Token (`GITHUB_PAT`)**.
 
@@ -111,8 +111,8 @@ Copy [`.env.example`](./.env.example) to `.env` and fill in your values. Startup
 | `GITHUB_WEBHOOK_SECRET` | **Yes** | — | Shared secret used to verify `X-Hub-Signature-256` HMAC signatures. |
 | `PORT` | No | `8080` | TCP port for the embedded HTTP server (`/webhook`, `/oauth/callback`, `/health`). |
 | `WEBHOOK_HOST` | No | `0.0.0.0` | Listen address for the embedded HTTP server. |
-| `DB_URI` | No | `/data/sync.db` | SQLite database file path (also honors legacy `DB_PATH` if `DB_URI` is unset). |
-| `DB_DRIVER` | No | `auto` | Storage backend selector (`auto` or `sqlite`). |
+| `DB_URI` | No | `/data/sync.db` | SQLite file path or MySQL/MariaDB URI (`mysql://user:pass@host:3306/db` or `mariadb://...`; supports `?ssl-mode=disabled\|preferred\|required\|verify_ca\|verify_identity&ssl-ca=...`). Also honors `DB_PATH` if `DB_URI` is unset. |
+| `DB_DRIVER` | No | `auto` | Storage backend selector (`auto`, `sqlite`, `mysql`, or `mariadb`). When `auto`, inferred automatically from `DB_URI`. |
 | `OUTBOX_MAX_RETRIES` | No | `10` | Maximum delivery attempts per queued outbox job before halting that thread's queue. |
 | `GITHUB_PAT` | Conditional | `""` | GitHub Personal Access Token for PAT auth mode. Required if GitHub App credentials are not set. |
 | `GITHUB_APP_ID` | Conditional | `""` | Numeric GitHub App ID. |
@@ -232,7 +232,7 @@ Endpoints exposed by the HTTP server:
 
 ### Building Locally (CMake)
 
-Dependencies required on Linux/MSYS2/Windows: C++20 compiler (`g++` / `clang++` / `MSVC`), CMake `>= 3.22`, OpenSSL, and SQLite3 (`D++` and `cpp-httplib` are automatically fetched via `FetchContent` if not installed locally).
+Dependencies required on Linux/MSYS2/Windows: C++20 compiler (`g++` / `clang++` / `MSVC`), CMake `>= 3.22`, OpenSSL, SQLite3, and MariaDB/MySQL C client (`D++`, `cpp-httplib`, and `mariadb-connector-c` are automatically fetched via `FetchContent` if not installed locally).
 
 ```bash
 # Development build (-O0, debug symbols)
@@ -266,7 +266,7 @@ src/
 ├── main.cpp                  # Entrypoint, signal handling, lifecycle wiring
 ├── config/                   # Typed env loader (AppConfig, ConfigLoader)
 ├── models/                   # Domain types, routes, outbox actions, enum codecs
-├── storage/                  # ISyncDatabase interface, DatabaseFactory, SqliteSyncDatabase
+├── storage/                  # ISyncDatabase interface, DatabaseFactory, SQLite & MySQL backends
 ├── auth/                     # PAT, RS256 JWT GitHub App auth, HybridAuthProvider, HMAC check
 ├── adapters/                 # DiscordAdapter (D++), GitHubClient, WebhookServer (cpp-httplib)
 └── sync/                     # SyncCoordinator, OutboxWorker, MarkdownTranslator, TagSyncMapper

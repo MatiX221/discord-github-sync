@@ -7,6 +7,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     cmake \
     git \
+    libmariadb-dev \
     libsqlite3-dev \
     libssl-dev \
     ninja-build \
@@ -28,6 +29,7 @@ FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
+    libmariadb3 \
     libsqlite3-0 \
     libssl3 \
     zlib1g \

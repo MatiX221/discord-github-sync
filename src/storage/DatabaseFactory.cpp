@@ -9,6 +9,7 @@
 
 #include "config/AppConfig.hpp"
 #include "storage/ISyncDatabase.hpp"
+#include "storage/MySqlSyncDatabase.hpp"
 #include "storage/SqliteSyncDatabase.hpp"
 
 namespace syncbot {
@@ -34,7 +35,7 @@ std::string infer_driver_from_uri(std::string_view uri) {
   if (starts_with_icase(uri, "postgres://") || starts_with_icase(uri, "postgresql://")) {
     return "postgres";
   }
-  if (starts_with_icase(uri, "mysql://")) {
+  if (starts_with_icase(uri, "mysql://") || starts_with_icase(uri, "mariadb://")) {
     return "mysql";
   }
   if (starts_with_icase(uri, "mongodb://") || starts_with_icase(uri, "mongodb+srv://")) {
@@ -63,8 +64,8 @@ std::unique_ptr<ISyncDatabase> DatabaseFactory::create(const AppConfig& config) 
     db = std::make_unique<SqliteSyncDatabase>(strip_sqlite_scheme(config.db_uri));
   } else if (driver == "postgres" || driver == "postgresql") {
     throw std::runtime_error("PostgreSQL backend is not implemented yet");
-  } else if (driver == "mysql") {
-    throw std::runtime_error("MySQL backend is not implemented yet");
+  } else if (driver == "mysql" || driver == "mariadb") {
+    db = std::make_unique<MySqlSyncDatabase>(config.db_uri);
   } else if (driver == "mongodb" || driver == "mongo") {
     throw std::runtime_error("MongoDB backend is not implemented yet");
   } else {
