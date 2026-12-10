@@ -202,6 +202,29 @@ std::pair<int, std::string> GitHubClient::exchange_installation_token(
   return {res.status, res.body};
 }
 
+std::optional<int64_t> GitHubClient::fetch_repo_installation_id(
+    const std::string& repo_full_name, const std::string& bearer_jwt) {
+  if (!is_valid_repo_name(repo_full_name) || bearer_jwt.empty()) {
+    return std::nullopt;
+  }
+  std::multimap<std::string, std::string> headers = {
+      {"Authorization", "Bearer " + bearer_jwt},
+      {"Accept", "application/vnd.github+json"},
+      {"X-GitHub-Api-Version", kGitHubApiVersion},
+      {"User-Agent", kUserAgent},
+  };
+  GitHubHttpResult res = request_raw(
+      "https://api.github.com/repos/" + repo_full_name + "/installation", dpp::m_get, "", headers);
+  if (!res.is_success()) {
+    return std::nullopt;
+  }
+  auto parsed = json::parse(res.body, nullptr, false);
+  if (parsed.is_discarded() || !parsed.contains("id") || !parsed["id"].is_number_integer()) {
+    return std::nullopt;
+  }
+  return parsed["id"].get<int64_t>();
+}
+
 GitHubRepoCheck GitHubClient::verify_repo(const std::string& repo_full_name,
                                           std::optional<AuthMode> preferred_mode,
                                           std::optional<int64_t> installation_id) {

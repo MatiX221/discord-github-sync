@@ -650,12 +650,29 @@ void SyncCoordinator::handle_bind_command(const dpp::slashcommand_t& event) {
   const std::string repo = *repo_opt;
 
   if (selected_mode == AuthMode::GitHubApp) {
-    const auto installation_id = db_.find_installation_id(repo);
+    auto installation_id = db_.find_installation_id(repo);
+    bool deferred = false;
+    if (!installation_id.has_value() && auth_provider_.app_provider() != nullptr) {
+      event.thinking(true);
+      deferred = true;
+      try {
+        installation_id = github_client_.fetch_repo_installation_id(
+            repo, auth_provider_.app_provider()->create_app_jwt());
+        if (installation_id.has_value()) {
+          db_.upsert_repo_installation(repo, *installation_id);
+        }
+      } catch (...) {
+      }
+    }
     if (!installation_id.has_value()) {
-      event.reply(dpp::message("The GitHub App is not installed on `" + repo +
-                               "` yet. Install the GitHub App on that repository first, then run "
-                               "`/bind` again.")
-                      .set_flags(dpp::m_ephemeral));
+      const std::string err_msg = "The GitHub App is not installed on `" + repo +
+                                  "` yet. Install the GitHub App on that repository first, then "
+                                  "run `/bind` again.";
+      if (deferred) {
+        event.edit_original_response(dpp::message(err_msg));
+      } else {
+        event.reply(dpp::message(err_msg).set_flags(dpp::m_ephemeral));
+      }
       return;
     }
 
@@ -674,10 +691,14 @@ void SyncCoordinator::handle_bind_command(const dpp::slashcommand_t& event) {
                                  url_encode(config_.github_client_id) + "&redirect_uri=" +
                                  url_encode(redirect_uri) + "&state=" + url_encode(pv.nonce);
 
-    event.reply(dpp::message("Verify you have write/admin access to `" + repo +
-                             "` to complete binding:\n[Authorize with GitHub](" + auth_url +
-                             ")\n*This private link expires in 10 minutes.*")
-                    .set_flags(dpp::m_ephemeral));
+    const std::string prompt = "Verify you have write/admin access to `" + repo +
+                               "` to complete binding:\n[Authorize with GitHub](" + auth_url +
+                               ")\n*This private link expires in 10 minutes.*";
+    if (deferred) {
+      event.edit_original_response(dpp::message(prompt));
+    } else {
+      event.reply(dpp::message(prompt).set_flags(dpp::m_ephemeral));
+    }
     return;
   }
 

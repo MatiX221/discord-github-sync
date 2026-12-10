@@ -67,6 +67,9 @@ public:
                                                           const std::string& bearer_jwt,
                                                           const std::string& body);
 
+  std::optional<int64_t> fetch_repo_installation_id(const std::string& repo_full_name,
+                                                    const std::string& bearer_jwt);
+
   GitHubRepoCheck verify_repo(const std::string& repo_full_name,
                               std::optional<AuthMode> preferred_mode = std::nullopt,
                               std::optional<int64_t> installation_id = std::nullopt);

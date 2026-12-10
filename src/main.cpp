@@ -38,6 +38,8 @@ void signal_handler(int /*signum*/) {
 }  // namespace
 
 int main() {
+  std::cout << std::unitbuf;
+  std::cerr << std::unitbuf;
   std::signal(SIGINT, signal_handler);
   std::signal(SIGTERM, signal_handler);
 
@@ -47,7 +49,12 @@ int main() {
 
     dpp::cluster cluster(config.discord_token,
                          dpp::i_default_intents | dpp::i_message_content | dpp::i_guilds);
-    cluster.on_log(dpp::utility::cout_logger());
+    cluster.on_log([](const dpp::log_t& log) {
+      if (log.severity >= dpp::ll_info) {
+        std::cout << "[" << dpp::utility::current_date_time() << "] ["
+                  << dpp::utility::loglevel(log.severity) << "] " << log.message << std::endl;
+      }
+    });
 
     std::unique_ptr<syncbot::PatAuthProvider> pat_provider;
     if (config.has_pat()) {
