@@ -159,6 +159,49 @@ if(SYNC_LIB_SOURCES)
         target_link_libraries(sync_bot_lib PUBLIC mariadbclient)
       endif()
     endif()
+
+    find_package(PostgreSQL REQUIRED)
+    target_link_libraries(sync_bot_lib PUBLIC PostgreSQL::PostgreSQL)
+
+    if(PkgConfig_FOUND)
+      pkg_check_modules(MONGOC_PKG QUIET IMPORTED_TARGET mongoc2)
+      if(NOT MONGOC_PKG_FOUND)
+        pkg_check_modules(MONGOC_PKG QUIET IMPORTED_TARGET libmongoc-1.0)
+      endif()
+    endif()
+
+    if(MONGOC_PKG_FOUND)
+      target_link_libraries(sync_bot_lib PUBLIC PkgConfig::MONGOC_PKG)
+    else()
+      find_path(MONGOC_INCLUDE_DIR
+        NAMES mongoc/mongoc.h
+        PATH_SUFFIXES libmongoc-1.0
+      )
+      find_path(BSON_INCLUDE_DIR
+        NAMES bson/bson.h
+        PATH_SUFFIXES libbson-1.0
+      )
+      find_library(MONGOC_LIBRARY NAMES mongoc2 mongoc-1.0 mongoc)
+      find_library(BSON_LIBRARY NAMES bson2 bson-1.0 bson)
+      if(MONGOC_INCLUDE_DIR AND BSON_INCLUDE_DIR AND MONGOC_LIBRARY AND BSON_LIBRARY)
+        target_include_directories(sync_bot_lib PUBLIC "${MONGOC_INCLUDE_DIR}" "${BSON_INCLUDE_DIR}")
+        target_link_libraries(sync_bot_lib PUBLIC "${MONGOC_LIBRARY}" "${BSON_LIBRARY}")
+      else()
+        find_package(mongoc-1.0 CONFIG QUIET)
+        if(mongoc-1.0_FOUND AND TARGET mongo::mongoc_shared)
+          target_link_libraries(sync_bot_lib PUBLIC mongo::mongoc_shared)
+        elseif(mongoc-1.0_FOUND AND TARGET mongo::mongoc_static)
+          target_link_libraries(sync_bot_lib PUBLIC mongo::mongoc_static)
+        else()
+          find_package(mongoc CONFIG QUIET)
+          if(mongoc_FOUND AND TARGET mongoc::mongoc)
+            target_link_libraries(sync_bot_lib PUBLIC mongoc::mongoc)
+          else()
+            message(FATAL_ERROR "Could not find libmongoc / libbson (install mongo-c-driver / libmongoc-dev).")
+          endif()
+        endif()
+      endif()
+    endif()
   endif()
 
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/auth")

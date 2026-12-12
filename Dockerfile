@@ -7,7 +7,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     cmake \
     git \
+    libbson-dev \
     libmariadb-dev \
+    libmongoc-dev \
+    libpq-dev \
     libsqlite3-dev \
     libssl-dev \
     ninja-build \
@@ -29,7 +32,10 @@ FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
+    libbson-1.0-0 \
     libmariadb3 \
+    libmongoc-1.0-0 \
+    libpq5 \
     libsqlite3-0 \
     libssl3 \
     zlib1g \
