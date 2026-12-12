@@ -9,6 +9,7 @@
 #include "models/ChannelRoute.hpp"
 #include "models/OutboxJob.hpp"
 #include "models/RepoBinding.hpp"
+#include "models/RolePermission.hpp"
 #include "models/SyncedTypes.hpp"
 #include "storage/SqliteSyncDatabase.hpp"
 
@@ -260,12 +261,66 @@ void test_outbox_fifo_and_halt() {
   db.shutdown();
 }
 
+void test_role_permissions_crud() {
+  syncbot::SqliteSyncDatabase db(":memory:");
+  db.initialize();
+
+  syncbot::RolePermissionRule server_rule;
+  server_rule.guild_id = 42;
+  server_rule.role_id = 9001;
+  server_rule.repo_full_name = "";
+  server_rule.allow_mask = syncbot::perm_bit(syncbot::BotPerm::TriageAny) |
+                           syncbot::perm_bit(syncbot::BotPerm::ViewStatus);
+  server_rule.deny_mask = syncbot::perm_bit(syncbot::BotPerm::CreateIssues);
+  server_rule.updated_at = 100;
+  db.upsert_role_permission(server_rule);
+
+  syncbot::RolePermissionRule repo_rule;
+  repo_rule.guild_id = 42;
+  repo_rule.role_id = 9001;
+  repo_rule.repo_full_name = "owner/repo-a";
+  repo_rule.allow_mask = syncbot::perm_bit(syncbot::BotPerm::Import);
+  repo_rule.deny_mask = 0;
+  repo_rule.updated_at = 200;
+  db.upsert_role_permission(repo_rule);
+
+  auto found = db.find_role_permissions_by_guild(42);
+  assert(found.size() == 2);
+
+  // Upsert existing key updates masks cleanly without duplicating.
+  repo_rule.allow_mask |= syncbot::perm_bit(syncbot::BotPerm::ManageBindings);
+  repo_rule.updated_at = 250;
+  db.upsert_role_permission(repo_rule);
+
+  found = db.find_role_permissions_by_guild(42);
+  assert(found.size() == 2);
+  bool saw_repo_update = false;
+  for (const auto& r : found) {
+    if (r.repo_full_name == "owner/repo-a") {
+      saw_repo_update =
+          (r.allow_mask & syncbot::perm_bit(syncbot::BotPerm::ManageBindings)) != 0;
+    }
+  }
+  assert(saw_repo_update);
+
+  db.delete_role_permission(42, 9001, "owner/repo-a");
+  found = db.find_role_permissions_by_guild(42);
+  assert(found.size() == 1);
+  assert(found[0].repo_full_name.empty());
+
+  db.delete_role_permission(42, 9001, "");
+  assert(db.find_role_permissions_by_guild(42).empty());
+
+  db.shutdown();
+}
+
 }  // namespace
 
 int main() {
   test_legacy_migration_and_recovery_fields();
   test_threads_messages_routes_and_verifications();
   test_outbox_fifo_and_halt();
+  test_role_permissions_crud();
   std::cout << "test_sqlite_storage: ALL PASSED\n";
   return 0;
 }

@@ -298,6 +298,10 @@ void MongoSyncDatabase::create_indexes_locked() {
       {"outbox_jobs", "uq_outbox_id", true, {{"id", 1}}},
       {"outbox_jobs", "idx_outbox_order", false, {{"ordering_key", 1}, {"id", 1}}},
       {"outbox_jobs", "idx_outbox_ready", false, {{"next_run_at", 1}, {"id", 1}}},
+      {"role_permissions",
+       "uq_guild_role_repo",
+       true,
+       {{"guild_id", 1}, {"role_id", 1}, {"repo_full_name", 1}}},
   };
 
   for (const auto& spec : specs) {
@@ -1687,6 +1691,89 @@ std::vector<OutboxJob> MongoSyncDatabase::find_failed_jobs(int max_attempts, siz
   bson_error_t err{};
   if (mongoc_cursor_error(cur.get(), &err)) {
     throw std::runtime_error(std::string("MongoDB find_failed_jobs failed: ") + err.message);
+  }
+  return out;
+}
+
+void MongoSyncDatabase::upsert_role_permission(const RolePermissionRule& rule) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  ensure_ready();
+  auto coll = impl_->collection("role_permissions", config_.database);
+  const int64_t updated_at = rule.updated_at != 0 ? rule.updated_at : std::time(nullptr);
+
+  BsonPtr filter(BCON_NEW("guild_id", BCON_INT64(to_i64(rule.guild_id)), "role_id",
+                          BCON_INT64(to_i64(rule.role_id)), "repo_full_name",
+                          BCON_UTF8(rule.repo_full_name.c_str())),
+                 &bson_destroy);
+
+  BsonPtr set_doc(bson_new(), &bson_destroy);
+  bson_append_int64(set_doc.get(), "allow_mask", -1, static_cast<int64_t>(rule.allow_mask));
+  bson_append_int64(set_doc.get(), "deny_mask", -1, static_cast<int64_t>(rule.deny_mask));
+  bson_append_int64(set_doc.get(), "updated_at", -1, updated_at);
+
+  BsonPtr ins_doc(BCON_NEW("guild_id", BCON_INT64(to_i64(rule.guild_id)), "role_id",
+                           BCON_INT64(to_i64(rule.role_id)), "repo_full_name",
+                           BCON_UTF8(rule.repo_full_name.c_str())),
+                  &bson_destroy);
+  BsonPtr update(bson_new(), &bson_destroy);
+  bson_append_document(update.get(), "$set", -1, set_doc.get());
+  bson_append_document(update.get(), "$setOnInsert", -1, ins_doc.get());
+
+  BsonPtr opts(BCON_NEW("upsert", BCON_BOOL(true)), &bson_destroy);
+  ScopedBson reply;
+  bson_error_t err{};
+  if (!mongoc_collection_update_one(coll.get(), filter.get(), update.get(), opts.get(), &reply.doc,
+                                    &err)) {
+    throw std::runtime_error(std::string("MongoDB upsert_role_permission failed: ") + err.message);
+  }
+}
+
+void MongoSyncDatabase::delete_role_permission(uint64_t guild_id,
+                                               uint64_t role_id,
+                                               const std::string& repo_full_name) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  ensure_ready();
+  auto coll = impl_->collection("role_permissions", config_.database);
+
+  BsonPtr filter(BCON_NEW("guild_id", BCON_INT64(to_i64(guild_id)), "role_id",
+                          BCON_INT64(to_i64(role_id)), "repo_full_name",
+                          BCON_UTF8(repo_full_name.c_str())),
+                 &bson_destroy);
+  ScopedBson reply;
+  bson_error_t err{};
+  if (!mongoc_collection_delete_many(coll.get(), filter.get(), nullptr, &reply.doc, &err)) {
+    throw std::runtime_error(std::string("MongoDB delete_role_permission failed: ") + err.message);
+  }
+}
+
+std::vector<RolePermissionRule> MongoSyncDatabase::find_role_permissions_by_guild(
+    uint64_t guild_id) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  ensure_ready();
+  auto coll = impl_->collection("role_permissions", config_.database);
+
+  BsonPtr filter(BCON_NEW("guild_id", BCON_INT64(to_i64(guild_id))), &bson_destroy);
+  BsonPtr opts(
+      BCON_NEW("sort", "{", "role_id", BCON_INT32(1), "repo_full_name", BCON_INT32(1), "}"),
+      &bson_destroy);
+  CursorPtr cur(mongoc_collection_find_with_opts(coll.get(), filter.get(), opts.get(), nullptr),
+                &mongoc_cursor_destroy);
+  std::vector<RolePermissionRule> out;
+  const bson_t* doc = nullptr;
+  while (mongoc_cursor_next(cur.get(), &doc)) {
+    RolePermissionRule r;
+    r.guild_id = get_u64(doc, "guild_id");
+    r.role_id = get_u64(doc, "role_id");
+    r.repo_full_name = get_str(doc, "repo_full_name");
+    r.allow_mask = static_cast<uint32_t>(get_i64(doc, "allow_mask"));
+    r.deny_mask = static_cast<uint32_t>(get_i64(doc, "deny_mask"));
+    r.updated_at = get_i64(doc, "updated_at");
+    out.push_back(std::move(r));
+  }
+  bson_error_t err{};
+  if (mongoc_cursor_error(cur.get(), &err)) {
+    throw std::runtime_error(std::string("MongoDB find_role_permissions_by_guild failed: ") +
+                             err.message);
   }
   return out;
 }

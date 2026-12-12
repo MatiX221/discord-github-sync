@@ -827,6 +827,18 @@ void MySqlSyncDatabase::initialize() {
           INDEX idx_outbox_ordering (ordering_key, id)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
       )sql",
+      R"sql(
+        CREATE TABLE IF NOT EXISTS role_permissions (
+          guild_id BIGINT UNSIGNED NOT NULL,
+          role_id BIGINT UNSIGNED NOT NULL,
+          repo_full_name VARCHAR(255) NOT NULL DEFAULT '',
+          allow_mask INT UNSIGNED NOT NULL DEFAULT 0,
+          deny_mask INT UNSIGNED NOT NULL DEFAULT 0,
+          updated_at BIGINT NOT NULL,
+          PRIMARY KEY (guild_id, role_id, repo_full_name),
+          INDEX idx_role_perms_guild (guild_id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+      )sql",
   };
 
   for (const char* ddl : kCreateTables) {
@@ -1886,6 +1898,71 @@ std::vector<OutboxJob> MySqlSyncDatabase::find_failed_jobs(int max_attempts, siz
     out.push_back(read_outbox_job(row));
   }
   return out;
+}
+
+void MySqlSyncDatabase::upsert_role_permission(const RolePermissionRule& rule) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  ensure_connected();
+  const int64_t updated_at = rule.updated_at != 0 ? rule.updated_at : std::time(nullptr);
+  MySqlStmt st(impl_->conn, R"sql(
+    INSERT INTO role_permissions
+      (guild_id, role_id, repo_full_name, allow_mask, deny_mask, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON DUPLICATE KEY UPDATE
+      allow_mask = ?,
+      deny_mask = ?,
+      updated_at = ?
+  )sql");
+  st.bind_uint64(1, rule.guild_id);
+  st.bind_uint64(2, rule.role_id);
+  st.bind_text(3, rule.repo_full_name);
+  st.bind_int64(4, static_cast<int64_t>(rule.allow_mask));
+  st.bind_int64(5, static_cast<int64_t>(rule.deny_mask));
+  st.bind_int64(6, updated_at);
+  st.bind_int64(7, static_cast<int64_t>(rule.allow_mask));
+  st.bind_int64(8, static_cast<int64_t>(rule.deny_mask));
+  st.bind_int64(9, updated_at);
+  st.step_done();
+}
+
+void MySqlSyncDatabase::delete_role_permission(uint64_t guild_id,
+                                               uint64_t role_id,
+                                               const std::string& repo_full_name) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  ensure_connected();
+  MySqlStmt st(impl_->conn, R"sql(
+    DELETE FROM role_permissions
+    WHERE guild_id = ? AND role_id = ? AND repo_full_name = ?
+  )sql");
+  st.bind_uint64(1, guild_id);
+  st.bind_uint64(2, role_id);
+  st.bind_text(3, repo_full_name);
+  st.step_done();
+}
+
+std::vector<RolePermissionRule> MySqlSyncDatabase::find_role_permissions_by_guild(
+    uint64_t guild_id) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  ensure_connected();
+  MySqlStmt st(impl_->conn, R"sql(
+    SELECT guild_id, role_id, repo_full_name, allow_mask, deny_mask, updated_at
+    FROM role_permissions
+    WHERE guild_id = ?
+    ORDER BY role_id ASC, repo_full_name ASC
+  )sql");
+  st.bind_uint64(1, guild_id);
+  std::vector<RolePermissionRule> result;
+  for (const auto& row : st.fetch_all()) {
+    RolePermissionRule r;
+    r.guild_id = row.col_uint64(0);
+    r.role_id = row.col_uint64(1);
+    r.repo_full_name = row.col_text(2);
+    r.allow_mask = static_cast<uint32_t>(row.col_int64(3));
+    r.deny_mask = static_cast<uint32_t>(row.col_int64(4));
+    r.updated_at = row.col_int64(5);
+    result.push_back(std::move(r));
+  }
+  return result;
 }
 
 }  // namespace syncbot

@@ -592,6 +592,18 @@ void PostgresSyncDatabase::initialize() {
         CREATE INDEX IF NOT EXISTS idx_outbox_ready ON outbox_jobs(next_run_at, id);
         CREATE INDEX IF NOT EXISTS idx_outbox_ordering ON outbox_jobs(ordering_key, id);
       )sql",
+      R"sql(
+        CREATE TABLE IF NOT EXISTS role_permissions (
+          guild_id NUMERIC(20,0) NOT NULL,
+          role_id NUMERIC(20,0) NOT NULL,
+          repo_full_name TEXT NOT NULL DEFAULT '',
+          allow_mask BIGINT NOT NULL DEFAULT 0,
+          deny_mask BIGINT NOT NULL DEFAULT 0,
+          updated_at BIGINT NOT NULL,
+          PRIMARY KEY (guild_id, role_id, repo_full_name)
+        );
+        CREATE INDEX IF NOT EXISTS idx_role_perms_guild ON role_permissions(guild_id);
+      )sql",
   };
 
   for (const char* ddl : kCreateTables) {
@@ -1707,6 +1719,74 @@ std::vector<OutboxJob> PostgresSyncDatabase::find_failed_jobs(int max_attempts, 
   out.reserve(static_cast<std::size_t>(res.rows()));
   for (int i = 0; i < res.rows(); ++i) {
     out.push_back(read_outbox_job(res, i));
+  }
+  return out;
+}
+
+void PostgresSyncDatabase::upsert_role_permission(const RolePermissionRule& rule) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  ensure_connected();
+  const int64_t updated_at = rule.updated_at != 0 ? rule.updated_at : std::time(nullptr);
+
+  PgParams p;
+  p.add_uint64(rule.guild_id);
+  p.add_uint64(rule.role_id);
+  p.add_text(rule.repo_full_name);
+  p.add_int64(static_cast<int64_t>(rule.allow_mask));
+  p.add_int64(static_cast<int64_t>(rule.deny_mask));
+  p.add_int64(updated_at);
+
+  p.exec(impl_->conn, R"sql(
+    INSERT INTO role_permissions
+      (guild_id, role_id, repo_full_name, allow_mask, deny_mask, updated_at)
+    VALUES ($1, $2, $3, $4, $5, $6)
+    ON CONFLICT (guild_id, role_id, repo_full_name) DO UPDATE SET
+      allow_mask = EXCLUDED.allow_mask,
+      deny_mask = EXCLUDED.deny_mask,
+      updated_at = EXCLUDED.updated_at
+  )sql");
+}
+
+void PostgresSyncDatabase::delete_role_permission(uint64_t guild_id,
+                                                  uint64_t role_id,
+                                                  const std::string& repo_full_name) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  ensure_connected();
+
+  PgParams p;
+  p.add_uint64(guild_id);
+  p.add_uint64(role_id);
+  p.add_text(repo_full_name);
+  p.exec(impl_->conn, R"sql(
+    DELETE FROM role_permissions
+    WHERE guild_id = $1 AND role_id = $2 AND repo_full_name = $3
+  )sql");
+}
+
+std::vector<RolePermissionRule> PostgresSyncDatabase::find_role_permissions_by_guild(
+    uint64_t guild_id) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  ensure_connected();
+
+  PgParams p;
+  p.add_uint64(guild_id);
+  const PgResultPtr res = p.exec(impl_->conn, R"sql(
+    SELECT guild_id, role_id, repo_full_name, allow_mask, deny_mask, updated_at
+    FROM role_permissions
+    WHERE guild_id = $1
+    ORDER BY role_id ASC, repo_full_name ASC
+  )sql");
+  std::vector<RolePermissionRule> out;
+  out.reserve(static_cast<std::size_t>(res.rows()));
+  for (int i = 0; i < res.rows(); ++i) {
+    RolePermissionRule r;
+    r.guild_id = res.col_uint64(i, 0);
+    r.role_id = res.col_uint64(i, 1);
+    r.repo_full_name = res.col_text(i, 2);
+    r.allow_mask = static_cast<uint32_t>(res.col_int64(i, 3));
+    r.deny_mask = static_cast<uint32_t>(res.col_int64(i, 4));
+    r.updated_at = res.col_int64(i, 5);
+    out.push_back(std::move(r));
   }
   return out;
 }

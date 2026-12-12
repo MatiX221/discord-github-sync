@@ -20,6 +20,7 @@
 #include "auth/HybridAuthProvider.hpp"
 #include "config/AppConfig.hpp"
 #include "models/OutboxJob.hpp"
+#include "models/RolePermission.hpp"
 #include "models/SyncedTypes.hpp"
 #include "storage/ISyncDatabase.hpp"
 #include "sync/OutboxWorker.hpp"
@@ -103,6 +104,7 @@ private:
   void handle_close_or_reopen_command(const dpp::slashcommand_t& event, bool closing);
   void handle_status_command(const dpp::slashcommand_t& event);
   void handle_import_command(const dpp::slashcommand_t& event);
+  void handle_ranks_command(const dpp::slashcommand_t& event);
   void handle_help_command(const dpp::slashcommand_t& event);
 
   void handle_issue_opened(const IssueOpenedEvent& ev);
@@ -145,6 +147,19 @@ private:
       uint64_t guild_id, const std::string& repo_full_name);
   std::optional<std::string> resolve_linked_user_token(uint64_t discord_user_id,
                                                        bool force_refresh = false);
+
+  bool is_slash_guild_admin(const dpp::slashcommand_t& event) const;
+  bool member_has_bot_perm(const dpp::slashcommand_t& event,
+                           BotPerm perm,
+                           const std::string& repo_full_name = {}) const;
+  bool member_has_bot_perm_message(uint64_t guild_id,
+                                   uint64_t user_id,
+                                   bool has_hinted_roles,
+                                   const std::vector<uint64_t>& hinted_roles,
+                                   BotPerm perm,
+                                   const std::string& repo_full_name = {}) const;
+  bool has_thread_control_permission(const dpp::slashcommand_t& event,
+                                     const SyncedThread& th) const;
 
   std::string format_thread_title(uint64_t guild_id,
                                   const std::string& repo_full_name,

@@ -148,6 +148,81 @@ std::optional<int64_t> get_opt_int64(const dpp::slashcommand_t& event, const std
   return std::nullopt;
 }
 
+const dpp::command_data_option* find_sub_opt(const std::vector<dpp::command_data_option>& opts,
+                                             std::string_view name) {
+  for (const auto& o : opts) {
+    if (o.name == name) {
+      return &o;
+    }
+  }
+  return nullptr;
+}
+
+std::optional<std::string> get_sub_opt_string(const std::vector<dpp::command_data_option>& opts,
+                                              std::string_view name) {
+  if (const auto* o = find_sub_opt(opts, name)) {
+    if (const auto* s = std::get_if<std::string>(&o->value)) {
+      if (!s->empty()) {
+        return *s;
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<uint64_t> get_sub_opt_snowflake(const std::vector<dpp::command_data_option>& opts,
+                                                std::string_view name) {
+  if (const auto* o = find_sub_opt(opts, name)) {
+    if (const auto* id = std::get_if<dpp::snowflake>(&o->value)) {
+      if (*id != 0) {
+        return static_cast<uint64_t>(*id);
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<bool> get_sub_opt_bool(const std::vector<dpp::command_data_option>& opts,
+                                     std::string_view name) {
+  if (const auto* o = find_sub_opt(opts, name)) {
+    if (const auto* b = std::get_if<bool>(&o->value)) {
+      return *b;
+    }
+  }
+  return std::nullopt;
+}
+
+std::string format_role_display(uint64_t guild_id, uint64_t role_id) {
+  if (role_id == guild_id) {
+    return "`@everyone`";
+  }
+  return "<@&" + std::to_string(role_id) + ">";
+}
+
+std::string format_mask_list(uint32_t mask) {
+  std::ostringstream oss;
+  bool first = true;
+  for (const auto& desc : all_bot_perms()) {
+    if ((mask & perm_bit(desc.perm)) != 0) {
+      if (!first) oss << ", ";
+      oss << "`" << desc.key << "`";
+      first = false;
+    }
+  }
+  return first ? std::string("none") : oss.str();
+}
+
+std::vector<uint64_t> extract_member_role_ids(const dpp::guild_member& m) {
+  std::vector<uint64_t> roles;
+  roles.reserve(m.get_roles().size());
+  for (const auto& sf : m.get_roles()) {
+    if (sf != 0) {
+      roles.push_back(static_cast<uint64_t>(sf));
+    }
+  }
+  return roles;
+}
+
 std::string utf8_truncate_with_ellipsis(std::string s, std::size_t max_bytes) {
   if (s.size() <= max_bytes) {
     return s;
@@ -278,24 +353,6 @@ std::optional<int> extract_duplicate_reference(const std::string& text) {
     }
   }
   return std::nullopt;
-}
-
-bool has_thread_control_permission(const dpp::slashcommand_t& event, const SyncedThread& th) {
-  const dpp::snowflake user_sf = event.command.get_issuing_user().id;
-  const uint64_t user_id = static_cast<uint64_t>(user_sf);
-  if (th.creator_discord_id != 0 && user_id == th.creator_discord_id) {
-    return true;
-  }
-  if (auto* ch = dpp::find_channel(dpp::snowflake(th.thread_id))) {
-    if (ch->owner_id != 0 && static_cast<uint64_t>(ch->owner_id) == user_id) {
-      return true;
-    }
-  }
-  try {
-    return event.command.get_resolved_permission(user_sf).can(dpp::p_manage_threads);
-  } catch (...) {
-    return false;
-  }
 }
 
 std::string sanitize_img_url(std::string_view url) {
@@ -463,7 +520,7 @@ void SyncCoordinator::on_ready(const dpp::ready_t& /*event*/) {
   const dpp::snowflake app_id = discord_adapter_.cluster().me.id;
 
   dpp::slashcommand bind_cmd("bind", "Bind a GitHub repository to Discord Forum channel(s)", app_id);
-  bind_cmd.set_default_permissions(dpp::p_manage_guild)
+  bind_cmd
       .add_option(dpp::command_option(dpp::co_string, "repo", "Repository in owner/repo format", true))
       .add_option(
           dpp::command_option(dpp::co_channel, "issues_channel", "Forum channel for Issues", false)
@@ -477,7 +534,7 @@ void SyncCoordinator::on_ready(const dpp::ready_t& /*event*/) {
               .add_choice(dpp::command_option_choice("PAT (host token)", std::string("pat"))));
 
   dpp::slashcommand unbind_cmd("unbind", "Unbind a GitHub repository or Forum channel route", app_id);
-  unbind_cmd.set_default_permissions(dpp::p_manage_guild)
+  unbind_cmd
       .add_option(dpp::command_option(dpp::co_string, "repo",
                                       "Repository in owner/repo format (auto-selected if unambiguous)",
                                       false)
@@ -549,11 +606,10 @@ void SyncCoordinator::on_ready(const dpp::ready_t& /*event*/) {
 
   dpp::slashcommand status_cmd("status", "Show bound repositories, routes, and sync queue health",
                                app_id);
-  status_cmd.set_default_permissions(dpp::p_manage_guild);
 
   dpp::slashcommand import_cmd("import", "Import existing GitHub Issues/PRs into bound Forum(s)",
                                app_id);
-  import_cmd.set_default_permissions(dpp::p_manage_guild)
+  import_cmd
       .add_option(dpp::command_option(dpp::co_string, "repo",
                                       "Repository in owner/repo format (auto-selected if only 1 bound)",
                                       false)
@@ -574,6 +630,79 @@ void SyncCoordinator::on_ready(const dpp::ready_t& /*event*/) {
           .add_choice(dpp::command_option_choice("Status", std::string("status")))
           .add_choice(dpp::command_option_choice("Unlink", std::string("unlink"))));
 
+  dpp::slashcommand ranks_cmd("ranks", "Configure role/rank permissions for bot commands and syncing",
+                              app_id);
+  ranks_cmd.set_default_permissions(dpp::p_manage_guild);
+
+  {
+    dpp::command_option list_sub(
+        dpp::co_sub_command, "list",
+        "List assigned role rules or inspect all permissions for one role");
+    list_sub
+        .add_option(dpp::command_option(
+            dpp::co_role, "role", "Inspect all permissions (ON/OFF) for a specific role", false))
+        .add_option(dpp::command_option(dpp::co_string, "repo",
+                                        "Optional repository override scope (owner/repo)", false)
+                        .set_auto_complete(true));
+    ranks_cmd.add_option(list_sub);
+  }
+  {
+    dpp::command_option preset_sub(dpp::co_sub_command, "set-preset",
+                                  "Assign a named rank preset to a Discord role");
+    preset_sub
+        .add_option(dpp::command_option(dpp::co_role, "role",
+                                        "Discord role to configure (can be @everyone)", true))
+        .add_option(
+            dpp::command_option(dpp::co_string, "preset", "Rank preset to assign", true)
+                .add_choice(dpp::command_option_choice(
+                    "Maintainer (full bot management + triage + create + comments)",
+                    std::string("maintainer")))
+                .add_choice(dpp::command_option_choice(
+                    "Triage (triage any thread + create + comments)",
+                    std::string("triage")))
+                .add_choice(dpp::command_option_choice(
+                    "Creator (create issues + triage own + comments)", std::string("creator")))
+                .add_choice(dpp::command_option_choice(
+                    "Restricted (denies all bot actions & syncing)",
+                    std::string("restricted"))))
+        .add_option(dpp::command_option(
+                        dpp::co_string, "repo",
+                        "Optional repository scope (owner/repo); omit for server-wide", false)
+                        .set_auto_complete(true));
+    ranks_cmd.add_option(preset_sub);
+  }
+  {
+    dpp::command_option perm_opt(dpp::co_string, "permission", "Permission flag to allow or deny",
+                                  true);
+    for (const auto& desc : all_bot_perms()) {
+      perm_opt.add_choice(dpp::command_option_choice(desc.label, std::string(desc.key)));
+    }
+    dpp::command_option toggle_sub(dpp::co_sub_command, "toggle",
+                                  "Allow or deny a single bot permission on a Discord role");
+    toggle_sub
+        .add_option(dpp::command_option(dpp::co_role, "role",
+                                        "Discord role to configure (can be @everyone)", true))
+        .add_option(perm_opt)
+        .add_option(dpp::command_option(dpp::co_boolean, "allowed",
+                                        "True to allow, False to explicitly deny", true))
+        .add_option(dpp::command_option(
+                        dpp::co_string, "repo",
+                        "Optional repository scope (owner/repo); omit for server-wide", false)
+                        .set_auto_complete(true));
+    ranks_cmd.add_option(toggle_sub);
+  }
+  {
+    dpp::command_option clear_sub(dpp::co_sub_command, "clear",
+                                 "Remove configured permission rule for a Discord role");
+    clear_sub
+        .add_option(dpp::command_option(dpp::co_role, "role", "Discord role to reset", true))
+        .add_option(dpp::command_option(
+                        dpp::co_string, "repo",
+                        "Optional repository override to clear (omit for server-wide rule)", false)
+                        .set_auto_complete(true));
+    ranks_cmd.add_option(clear_sub);
+  }
+
   dpp::slashcommand help_cmd("help", "Show bot commands and setup instructions", app_id);
   help_cmd.add_option(
       dpp::command_option(dpp::co_string, "command", "Specific command to inspect", false)
@@ -585,10 +714,12 @@ void SyncCoordinator::on_ready(const dpp::ready_t& /*event*/) {
           .add_choice(dpp::command_option_choice("close", std::string("close")))
           .add_choice(dpp::command_option_choice("reopen", std::string("reopen")))
           .add_choice(dpp::command_option_choice("status", std::string("status")))
-          .add_choice(dpp::command_option_choice("import", std::string("import"))));
+          .add_choice(dpp::command_option_choice("import", std::string("import")))
+          .add_choice(dpp::command_option_choice("ranks", std::string("ranks"))));
 
   discord_adapter_.register_global_commands({bind_cmd, unbind_cmd, link_cmd, create_cmd, mark_cmd,
-                                             close_cmd, reopen_cmd, status_cmd, import_cmd, help_cmd});
+                                             close_cmd, reopen_cmd, status_cmd, import_cmd,
+                                             ranks_cmd, help_cmd});
 }
 
 void SyncCoordinator::on_slash_command(const dpp::slashcommand_t& event) {
@@ -611,6 +742,8 @@ void SyncCoordinator::on_slash_command(const dpp::slashcommand_t& event) {
     handle_status_command(event);
   } else if (cmd == "import") {
     handle_import_command(event);
+  } else if (cmd == "ranks") {
+    handle_ranks_command(event);
   } else if (cmd == "help") {
     handle_help_command(event);
   }
@@ -620,15 +753,23 @@ void SyncCoordinator::on_autocomplete(const dpp::autocomplete_t& event) {
   const uint64_t guild_id = static_cast<uint64_t>(event.command.guild_id);
   std::string focused_name;
   std::string query;
-  for (const auto& opt : event.options) {
-    if (opt.focused) {
-      focused_name = opt.name;
-      if (const auto* s = std::get_if<std::string>(&opt.value)) {
-        query = to_lower_ascii(*s);
+  auto find_focused = [&](const auto& self,
+                          const std::vector<dpp::command_option>& opts) -> bool {
+    for (const auto& opt : opts) {
+      if (opt.focused) {
+        focused_name = opt.name;
+        if (const auto* s = std::get_if<std::string>(&opt.value)) {
+          query = to_lower_ascii(*s);
+        }
+        return true;
       }
-      break;
+      if (!opt.options.empty() && self(self, opt.options)) {
+        return true;
+      }
     }
-  }
+    return false;
+  };
+  find_focused(find_focused, event.options);
 
   std::vector<dpp::command_option_choice> choices;
   if (focused_name == "repo") {
@@ -885,6 +1026,15 @@ std::optional<SyncedThread> SyncCoordinator::resolve_thread_target(
 
 void SyncCoordinator::handle_bind_command(const dpp::slashcommand_t& event) {
   const auto repo_opt = get_opt_string(event, "repo");
+  const std::string perm_repo =
+      (repo_opt.has_value() && is_valid_repo_slug(*repo_opt)) ? *repo_opt : std::string{};
+  if (!member_has_bot_perm(event, BotPerm::ManageBindings, perm_repo)) {
+    event.reply(
+        dpp::message("You don't have the `manage_bindings` permission to run `/bind`.")
+            .set_flags(dpp::m_ephemeral));
+    return;
+  }
+
   const auto issues_ch = get_opt_snowflake(event, "issues_channel");
   const auto prs_ch = get_opt_snowflake(event, "prs_channel");
   const auto auth_opt = get_opt_string(event, "auth");
@@ -1257,6 +1407,13 @@ void SyncCoordinator::handle_unbind_command(const dpp::slashcommand_t& event) {
   std::vector<SyncedThread> affected_threads;
   std::unordered_set<uint64_t> seen_thread_ids;
 
+  if (!member_has_bot_perm(event, BotPerm::ManageBindings, resolved_repo)) {
+    event.reply(dpp::message("You don't have the `manage_bindings` permission for `" +
+                             resolved_repo + "`.")
+                    .set_flags(dpp::m_ephemeral));
+    return;
+  }
+
   for (const auto& route : matched_routes) {
     affected_forums.insert(route.forum_channel_id);
     for (const auto& th : db_.find_threads_by_forum(route.forum_channel_id)) {
@@ -1328,6 +1485,12 @@ void SyncCoordinator::handle_create_command(const dpp::slashcommand_t& event) {
   }
   const std::string repo = *repo_opt;
   const uint64_t guild_id = static_cast<uint64_t>(event.command.guild_id);
+
+  if (!member_has_bot_perm(event, BotPerm::CreateIssues, repo)) {
+    event.reply(dpp::message("You don't have the `create_issues` permission for `" + repo + "`.")
+                    .set_flags(dpp::m_ephemeral));
+    return;
+  }
 
   const auto title_opt = get_opt_string(event, "title");
   if (!title_opt.has_value()) {
@@ -1511,7 +1674,8 @@ void SyncCoordinator::handle_mark_command(const dpp::slashcommand_t& event) {
 
   if (!has_thread_control_permission(event, th)) {
     event.reply(
-        dpp::message("Only the thread/issue creator or a moderator with `Manage Threads` can use `/mark`.")
+        dpp::message("You don't have permission to use `/mark` here (requires thread/issue creator "
+                     "with `triage_own`, a role with `triage_any`, or Server Admin).")
             .set_flags(dpp::m_ephemeral));
     return;
   }
@@ -1688,7 +1852,8 @@ void SyncCoordinator::handle_close_or_reopen_command(const dpp::slashcommand_t& 
 
   if (!has_thread_control_permission(event, *thread_opt)) {
     event.reply(
-        dpp::message("Only the thread/issue creator or a moderator with `Manage Threads` can use this command.")
+        dpp::message("You don't have permission to use this command (requires thread/issue creator "
+                     "with `triage_own`, a role with `triage_any`, or Server Admin).")
             .set_flags(dpp::m_ephemeral));
     return;
   }
@@ -1756,6 +1921,12 @@ void SyncCoordinator::handle_close_or_reopen_command(const dpp::slashcommand_t& 
 }
 
 void SyncCoordinator::handle_status_command(const dpp::slashcommand_t& event) {
+  if (!member_has_bot_perm(event, BotPerm::ViewStatus)) {
+    event.reply(dpp::message("You don't have the `view_status` permission in this server.")
+                    .set_flags(dpp::m_ephemeral));
+    return;
+  }
+
   const uint64_t guild_id = static_cast<uint64_t>(event.command.guild_id);
   const auto bindings = db_.find_bindings_by_guild(guild_id);
   const auto routes = db_.find_routes_by_guild(guild_id);
@@ -1813,6 +1984,12 @@ void SyncCoordinator::handle_import_command(const dpp::slashcommand_t& event) {
 
   const uint64_t guild_id = static_cast<uint64_t>(event.command.guild_id);
   const std::string repo = *repo_opt;
+
+  if (!member_has_bot_perm(event, BotPerm::Import, repo)) {
+    event.reply(dpp::message("You don't have the `import` permission for `" + repo + "`.")
+                    .set_flags(dpp::m_ephemeral));
+    return;
+  }
 
   const std::string state = get_opt_string(event, "state").value_or("open");
   const int limit = static_cast<int>(get_opt_int64(event, "limit").value_or(25));
@@ -1938,6 +2115,377 @@ void SyncCoordinator::handle_import_command(const dpp::slashcommand_t& event) {
                    std::to_string(skipped_threads) + "` existing threads)."));
 }
 
+bool SyncCoordinator::is_slash_guild_admin(const dpp::slashcommand_t& event) const {
+  const uint64_t guild_id = static_cast<uint64_t>(event.command.guild_id);
+  if (guild_id == 0) {
+    return false;
+  }
+  const dpp::snowflake user_sf = event.command.get_issuing_user().id;
+  if (auto* g = dpp::find_guild(event.command.guild_id)) {
+    if (g->owner_id == user_sf) {
+      return true;
+    }
+    if (event.command.member.user_id != 0) {
+      const dpp::permission perms = g->base_permissions(event.command.member);
+      if (perms.can(dpp::p_administrator) || perms.can(dpp::p_manage_guild)) {
+        return true;
+      }
+    }
+  }
+  try {
+    const dpp::permission resolved = event.command.get_resolved_permission(user_sf);
+    if (resolved.can(dpp::p_administrator) || resolved.can(dpp::p_manage_guild)) {
+      return true;
+    }
+  } catch (...) {
+  }
+  return false;
+}
+
+bool SyncCoordinator::member_has_bot_perm(const dpp::slashcommand_t& event,
+                                          BotPerm perm,
+                                          const std::string& repo_full_name) const {
+  const uint64_t guild_id = static_cast<uint64_t>(event.command.guild_id);
+  if (guild_id == 0) {
+    return false;
+  }
+  if (is_slash_guild_admin(event)) {
+    return true;
+  }
+  const auto rules = db_.find_role_permissions_by_guild(guild_id);
+  if (rules.empty()) {
+    return has_bot_perm(kDefaultEveryonePermsMask, perm);
+  }
+  const uint64_t user_id = static_cast<uint64_t>(event.command.get_issuing_user().id);
+  const bool has_member = event.command.member.user_id != 0;
+  std::vector<uint64_t> role_ids;
+  if (has_member) {
+    role_ids = extract_member_role_ids(event.command.member);
+  } else {
+    const auto ctx = discord_adapter_.get_member_context(guild_id, user_id, false, {});
+    if (ctx.is_guild_admin) {
+      return true;
+    }
+    role_ids = ctx.role_ids;
+  }
+  const uint32_t mask =
+      resolve_effective_permissions(guild_id, role_ids, false, repo_full_name, rules);
+  return has_bot_perm(mask, perm);
+}
+
+bool SyncCoordinator::member_has_bot_perm_message(uint64_t guild_id,
+                                                  uint64_t user_id,
+                                                  bool has_hinted_roles,
+                                                  const std::vector<uint64_t>& hinted_roles,
+                                                  BotPerm perm,
+                                                  const std::string& repo_full_name) const {
+  if (guild_id == 0 || user_id == 0) {
+    return false;
+  }
+  const auto rules = db_.find_role_permissions_by_guild(guild_id);
+  if (rules.empty()) {
+    if (has_bot_perm(kDefaultEveryonePermsMask, perm)) {
+      return true;
+    }
+  }
+  const auto ctx =
+      discord_adapter_.get_member_context(guild_id, user_id, has_hinted_roles, hinted_roles);
+  const uint32_t mask = resolve_effective_permissions(guild_id, ctx.role_ids, ctx.is_guild_admin,
+                                                      repo_full_name, rules);
+  return has_bot_perm(mask, perm);
+}
+
+bool SyncCoordinator::has_thread_control_permission(const dpp::slashcommand_t& event,
+                                                    const SyncedThread& th) const {
+  if (is_slash_guild_admin(event)) {
+    return true;
+  }
+  const dpp::snowflake user_sf = event.command.get_issuing_user().id;
+  const uint64_t user_id = static_cast<uint64_t>(user_sf);
+
+  bool is_creator = false;
+  if (th.creator_discord_id != 0 && user_id == th.creator_discord_id) {
+    is_creator = true;
+  } else if (auto* ch = dpp::find_channel(dpp::snowflake(th.thread_id))) {
+    if (ch->owner_id != 0 && static_cast<uint64_t>(ch->owner_id) == user_id) {
+      is_creator = true;
+    }
+  }
+
+  const uint64_t guild_id = static_cast<uint64_t>(event.command.guild_id);
+  if (guild_id == 0) {
+    return false;
+  }
+  const auto rules = db_.find_role_permissions_by_guild(guild_id);
+  if (rules.empty()) {
+    const uint32_t mask = kDefaultEveryonePermsMask;
+    return has_bot_perm(mask, BotPerm::TriageAny) ||
+           (is_creator && has_bot_perm(mask, BotPerm::TriageOwn));
+  }
+
+  const bool has_member = event.command.member.user_id != 0;
+  std::vector<uint64_t> role_ids;
+  if (has_member) {
+    role_ids = extract_member_role_ids(event.command.member);
+  } else {
+    const auto ctx = discord_adapter_.get_member_context(guild_id, user_id, false, {});
+    if (ctx.is_guild_admin) {
+      return true;
+    }
+    role_ids = ctx.role_ids;
+  }
+  const uint32_t mask =
+      resolve_effective_permissions(guild_id, role_ids, false, th.repo_full_name, rules);
+  return has_bot_perm(mask, BotPerm::TriageAny) ||
+         (is_creator && has_bot_perm(mask, BotPerm::TriageOwn));
+}
+
+void SyncCoordinator::handle_ranks_command(const dpp::slashcommand_t& event) {
+  const uint64_t guild_id = static_cast<uint64_t>(event.command.guild_id);
+  if (guild_id == 0) {
+    event.reply(dpp::message("`/ranks` can only be used inside a Discord server.")
+                    .set_flags(dpp::m_ephemeral));
+    return;
+  }
+  if (!is_slash_guild_admin(event)) {
+    event.reply(
+        dpp::message("Only server administrators (`Administrator` or `Manage Server`) can manage "
+                     "bot ranks.")
+            .set_flags(dpp::m_ephemeral));
+    return;
+  }
+
+  const auto& ci = event.command.get_command_interaction();
+  if (ci.options.empty() || ci.options[0].type != dpp::co_sub_command) {
+    event.reply(
+        dpp::message("Choose a `/ranks` subcommand: `list`, `set-preset`, `toggle`, or `clear`.")
+            .set_flags(dpp::m_ephemeral));
+    return;
+  }
+  const std::string& sub = ci.options[0].name;
+  const auto& sub_opts = ci.options[0].options;
+
+  std::string repo_scope;
+  if (const auto repo_opt = get_sub_opt_string(sub_opts, "repo")) {
+    const std::string trimmed_repo = trim_ascii(*repo_opt);
+    if (!trimmed_repo.empty()) {
+      if (!is_valid_repo_slug(trimmed_repo)) {
+        event.reply(
+            dpp::message("Invalid `repo` `" + trimmed_repo + "`; use `owner/repo` format.")
+                .set_flags(dpp::m_ephemeral));
+        return;
+      }
+      repo_scope = trimmed_repo;
+      const std::string lower_repo = to_lower_ascii(trimmed_repo);
+      for (const auto& b : db_.find_bindings_by_guild(guild_id)) {
+        if (to_lower_ascii(b.repo_full_name) == lower_repo) {
+          repo_scope = b.repo_full_name;
+          break;
+        }
+      }
+    }
+  }
+
+  auto rules = db_.find_role_permissions_by_guild(guild_id);
+  const std::string scope_label =
+      repo_scope.empty() ? std::string("server-wide") : ("`" + repo_scope + "`");
+
+  if (sub == "list") {
+    const auto role_opt = get_sub_opt_snowflake(sub_opts, "role");
+    std::ostringstream oss;
+    if (role_opt.has_value()) {
+      const uint64_t role_id = *role_opt;
+      const auto flags = inspect_single_role_permissions(guild_id, role_id, repo_scope, rules);
+      oss << "**Rank Permissions for " << format_role_display(guild_id, role_id) << "** ("
+          << scope_label << ")\n";
+      for (const auto& st : flags) {
+        const std::string key = bot_perm_to_string(st.perm);
+        std::string label = key;
+        for (const auto& desc : all_bot_perms()) {
+          if (desc.perm == st.perm) {
+            label = desc.label;
+            break;
+          }
+        }
+        const char* src_str = st.source == PermSource::Repo
+                                  ? "repo"
+                                  : (st.source == PermSource::Server ? "server" : "default");
+        oss << "• `" << key << "` (" << label << "): "
+            << (st.allowed ? "✅ **ON**" : "❌ **OFF**") << " *[" << src_str << "]*\n";
+      }
+      if (role_id != guild_id) {
+        oss << "\n*Note: Members also inherit `@everyone` rules unless explicitly allowed or "
+               "denied on their role. Server Admins always have all permissions.*";
+      } else {
+        oss << "\n*Note: `@everyone` forms the baseline for non-admin members; other roles can "
+               "grant or deny overrides on top.*";
+      }
+      event.reply(dpp::message(oss.str()).set_flags(dpp::m_ephemeral));
+      return;
+    }
+
+    std::sort(rules.begin(), rules.end(),
+              [guild_id](const RolePermissionRule& a, const RolePermissionRule& b) {
+                const bool a_srv = a.repo_full_name.empty();
+                const bool b_srv = b.repo_full_name.empty();
+                if (a_srv != b_srv) return a_srv;
+                if (a.repo_full_name != b.repo_full_name) {
+                  return to_lower_ascii(a.repo_full_name) < to_lower_ascii(b.repo_full_name);
+                }
+                const bool a_ev = a.role_id == guild_id;
+                const bool b_ev = b.role_id == guild_id;
+                if (a_ev != b_ev) return a_ev;
+                return a.role_id < b.role_id;
+              });
+
+    const std::string lower_filter = to_lower_ascii(repo_scope);
+    std::vector<RolePermissionRule> visible;
+    for (const auto& r : rules) {
+      if (repo_scope.empty() || r.repo_full_name.empty() ||
+          to_lower_ascii(r.repo_full_name) == lower_filter) {
+        visible.push_back(r);
+      }
+    }
+
+    oss << "**Discord Rank Permissions**"
+        << (repo_scope.empty() ? "" : (" (`" + repo_scope + "` & server base)")) << "\n";
+    if (visible.empty()) {
+      oss << "• No custom role rules configured yet.\n"
+          << "• Default `@everyone`: `triage_own`, `create_issues`, `sync_comments` (**ON**); "
+             "`manage_bindings`, `import`, `view_status`, `triage_any` (**OFF** unless Server "
+             "Admin).\n";
+    } else {
+      for (const auto& r : visible) {
+        const std::string r_scope =
+            r.repo_full_name.empty() ? "[Server]" : ("[`" + r.repo_full_name + "`]");
+        const std::string preset = detect_role_preset_name(r.allow_mask, r.deny_mask);
+        oss << "• " << r_scope << " " << format_role_display(guild_id, r.role_id);
+        if (!preset.empty() && preset != "custom") {
+          oss << " — preset: `" << preset << "`";
+        }
+        oss << " | Allow: " << format_mask_list(r.allow_mask);
+        if (r.deny_mask != 0) {
+          oss << " | Deny: " << format_mask_list(r.deny_mask);
+        }
+        oss << "\n";
+      }
+    }
+    oss << "\n*Server Owners / `Administrator` / `Manage Server` always retain full access. "
+           "Run `/ranks list role:@Role` to inspect all 7 ON/OFF flags for a specific role.*";
+    event.reply(dpp::message(oss.str()).set_flags(dpp::m_ephemeral));
+    return;
+  }
+
+  const auto role_opt = get_sub_opt_snowflake(sub_opts, "role");
+  if (!role_opt.has_value()) {
+    event.reply(dpp::message("Specify a target `role`.").set_flags(dpp::m_ephemeral));
+    return;
+  }
+  const uint64_t role_id = *role_opt;
+  const std::string role_disp = format_role_display(guild_id, role_id);
+
+  if (sub == "set-preset") {
+    const auto preset_opt = get_sub_opt_string(sub_opts, "preset");
+    if (!preset_opt.has_value()) {
+      event.reply(dpp::message("Specify a `preset` name.").set_flags(dpp::m_ephemeral));
+      return;
+    }
+    const auto masks = role_preset_masks(*preset_opt);
+    if (!masks.has_value()) {
+      event.reply(dpp::message("Unknown preset `" + *preset_opt +
+                               "`. Choose `maintainer`, `triage`, `creator`, or `restricted`.")
+                      .set_flags(dpp::m_ephemeral));
+      return;
+    }
+    RolePermissionRule rule;
+    rule.guild_id = guild_id;
+    rule.role_id = role_id;
+    rule.repo_full_name = repo_scope;
+    rule.allow_mask = masks->first;
+    rule.deny_mask = masks->second;
+    rule.updated_at = current_epoch_seconds();
+    db_.upsert_role_permission(rule);
+
+    std::ostringstream oss;
+    oss << "Applied preset `" << to_lower_ascii(*preset_opt) << "` to " << role_disp << " ("
+        << scope_label << ").\n• Allowed: " << format_mask_list(rule.allow_mask)
+        << "\n• Denied: " << format_mask_list(rule.deny_mask);
+    event.reply(dpp::message(oss.str()).set_flags(dpp::m_ephemeral));
+    return;
+  }
+
+  if (sub == "toggle") {
+    const auto perm_opt = get_sub_opt_string(sub_opts, "permission");
+    const auto allowed_opt = get_sub_opt_bool(sub_opts, "allowed");
+    if (!perm_opt.has_value() || !allowed_opt.has_value()) {
+      event.reply(
+          dpp::message("Specify both `permission` and `allowed`.").set_flags(dpp::m_ephemeral));
+      return;
+    }
+    const auto perm = bot_perm_from_string(*perm_opt);
+    if (!perm.has_value()) {
+      event.reply(dpp::message("Unknown permission `" + *perm_opt + "`.").set_flags(dpp::m_ephemeral));
+      return;
+    }
+    const std::string lower_repo = to_lower_ascii(repo_scope);
+    RolePermissionRule rule;
+    rule.guild_id = guild_id;
+    rule.role_id = role_id;
+    rule.repo_full_name = repo_scope;
+    for (const auto& existing : rules) {
+      if (existing.role_id == role_id &&
+          to_lower_ascii(existing.repo_full_name) == lower_repo) {
+        rule = existing;
+        rule.repo_full_name = repo_scope;
+        break;
+      }
+    }
+    const uint32_t bit = perm_bit(*perm);
+    if (*allowed_opt) {
+      rule.allow_mask |= bit;
+      rule.deny_mask &= ~bit;
+    } else {
+      rule.deny_mask |= bit;
+      rule.allow_mask &= ~bit;
+    }
+    rule.updated_at = current_epoch_seconds();
+    db_.upsert_role_permission(rule);
+
+    event.reply(dpp::message("Set `" + bot_perm_to_string(*perm) + "` to **" +
+                             (*allowed_opt ? "ON (allowed)" : "OFF (denied)") + "** for " +
+                             role_disp + " (" + scope_label + ").")
+                    .set_flags(dpp::m_ephemeral));
+    return;
+  }
+
+  if (sub == "clear") {
+    const std::string lower_repo = to_lower_ascii(repo_scope);
+    std::string stored_repo = repo_scope;
+    bool existed = false;
+    for (const auto& existing : rules) {
+      if (existing.role_id == role_id &&
+          to_lower_ascii(existing.repo_full_name) == lower_repo) {
+        stored_repo = existing.repo_full_name;
+        existed = true;
+        break;
+      }
+    }
+    db_.delete_role_permission(guild_id, role_id, stored_repo);
+    if (existed) {
+      event.reply(dpp::message("Cleared configured permission rule for " + role_disp + " (" +
+                               scope_label + ").")
+                      .set_flags(dpp::m_ephemeral));
+    } else {
+      event.reply(dpp::message("No configured permission rule existed for " + role_disp + " (" +
+                               scope_label + ").")
+                      .set_flags(dpp::m_ephemeral));
+    }
+    return;
+  }
+
+  event.reply(dpp::message("Unknown `/ranks` subcommand `" + sub + "`.").set_flags(dpp::m_ephemeral));
+}
+
 void SyncCoordinator::handle_help_command(const dpp::slashcommand_t& event) {
   const auto cmd_filter = get_opt_string(event, "command");
   std::string msg;
@@ -1945,19 +2493,21 @@ void SyncCoordinator::handle_help_command(const dpp::slashcommand_t& event) {
   if (!cmd_filter.has_value()) {
     msg =
         "**GitHub ↔ Discord Sync Bot Help**\n\n"
-        "**Admin Commands** *(Manage Server required, replies are private)*\n"
+        "**Configuration & Sync Commands** *(governed by `/ranks`, Server Admin by default)*\n"
         "• `/bind repo:<owner/repo> [issues_channel] [prs_channel] [auth]` — Link a repo to Forum "
         "channel(s) for Issues, PRs, or both.\n"
         "• `/unbind [repo] [channel] [target] [cleanup]` — Remove Issue, PR, or all routes (`keep` "
         "pauses sync, `archive` archives/locks threads, `delete` deletes Discord threads).\n"
         "• `/import [repo] [state] [limit]` — Backfill existing Issues/PRs.\n"
-        "• `/status` — View bound repos, routes, and outbox queue health.\n\n"
+        "• `/status` — View bound repos, routes, and outbox queue health.\n"
+        "• `/ranks <list|set-preset|toggle|clear>` — Assign rank presets or per-flag permissions "
+        "to Discord roles, server-wide or per-repo *(Manage Server required)*.\n\n"
         "**Issue & Thread Commands**\n"
         "• `/link [action]` — Connect your GitHub account so messages post under your real profile (or falls back to Discord name & avatar).\n"
         "• `/create title [body] [status] [repo]` — Open a new GitHub Issue and synced Forum thread.\n"
-        "• `/mark status [target] [duplicate_of] [repo]` — Set `todo` / `in progress` / `in review` / `duplicate` (creator or `Manage Threads`).\n"
-        "• `/close [reason]` — Close the linked Issue/PR and archive the thread (creator or `Manage Threads`).\n"
-        "• `/reopen` — Reopen the linked Issue/PR and unarchive the thread (creator or `Manage Threads`).\n"
+        "• `/mark status [target] [duplicate_of] [repo]` — Set `todo` / `in progress` / `in review` / `duplicate` (creator with `triage_own`, `triage_any`, or Admin).\n"
+        "• `/close [reason]` — Close the linked Issue/PR and archive the thread (creator with `triage_own`, `triage_any`, or Admin).\n"
+        "• `/reopen` — Reopen the linked Issue/PR and unarchive the thread (creator with `triage_own`, `triage_any`, or Admin).\n"
         "• `/help [command]` — Show this guide.\n\n"
         "**How Sync Works**\n"
         "• New GitHub Issues/PRs create Forum threads; replies sync both ways (with GitHub author "
@@ -1970,31 +2520,37 @@ void SyncCoordinator::handle_help_command(const dpp::slashcommand_t& event) {
         "`[auth:app|pat]`\n"
         "Links a repository to separate Forum channels (one for Issues, one for PRs) or the same "
         "Forum channel for both. In GitHub App mode, you'll get a private OAuth link to verify "
-        "write access.";
+        "write access. Requires `manage_bindings` (or Server Admin).";
   } else if (*cmd_filter == "unbind") {
     msg = "**/unbind** `[repo:<owner/repo>]` `[channel:#forum]` `[target:all|issues|prs]` "
           "`[cleanup:keep|archive|delete]`\n"
           "Removes routing for a repository and/or Forum channel (refuses if ambiguous). "
           "`keep` pauses sync and preserves threads, `archive` locks/archives them, and "
-          "`delete` removes the Discord threads and local sync mappings.";
+          "`delete` removes the Discord threads and local sync mappings. Requires `manage_bindings`.";
   } else if (*cmd_filter == "link") {
     msg = "**/link** `[action:connect|status|unlink]`\nLinks your Discord user to your GitHub account via OAuth so your synced issues and comments post as your real GitHub user (unlinked users post with their Discord avatar & name).";
   } else if (*cmd_filter == "create") {
     msg = "**/create** `title:<text>` `[body:<text>]` `[status:todo|in progress|in review]` `[repo:<owner/repo>]`\n"
-          "Creates a new GitHub Issue and opens its synced Discord Forum thread.";
+          "Creates a new GitHub Issue and opens its synced Discord Forum thread. Requires `create_issues`.";
   } else if (*cmd_filter == "mark") {
     msg = "**/mark** `status:<todo|in progress|in review|duplicate>` `[target:#num or #thread]` `[duplicate_of:#num or #thread]` `[repo]`\n"
-          "Updates workflow labels/Forum tags on both sides (requires thread/issue creator or `Manage Threads`). Marking `duplicate` closes the issue & archives the thread.";
+          "Updates workflow labels/Forum tags on both sides (requires creator with `triage_own`, role with `triage_any`, or Server Admin). Marking `duplicate` closes the issue & archives the thread.";
   } else if (*cmd_filter == "close") {
     msg = "**/close** `[reason:completed|not_planned|duplicate]`\nCloses the linked Issue/PR on GitHub and "
-          "archives/locks the Discord thread (requires creator or `Manage Threads`).";
+          "archives/locks the Discord thread (requires creator with `triage_own`, `triage_any`, or Server Admin).";
   } else if (*cmd_filter == "reopen") {
-    msg = "**/reopen**\nReopens the linked Issue/PR on GitHub and unarchives/unlocks this thread (requires creator or `Manage Threads`).";
+    msg = "**/reopen**\nReopens the linked Issue/PR on GitHub and unarchives/unlocks this thread (requires creator with `triage_own`, `triage_any`, or Server Admin).";
   } else if (*cmd_filter == "status") {
-    msg = "**/status**\nDisplays all bound repositories, active Forum routes, and outbox queue depth.";
+    msg = "**/status**\nDisplays all bound repositories, active Forum routes, and outbox queue depth. Requires `view_status`.";
   } else if (*cmd_filter == "import") {
     msg = "**/import** `[repo:<owner/repo>]` `[state:open|closed|all]` `[limit:1-100]`\nQueues "
-          "existing GitHub Issues/PRs into the outbox worker.";
+          "existing GitHub Issues/PRs into the outbox worker. Requires `import`.";
+  } else if (*cmd_filter == "ranks") {
+    msg = "**/ranks** `<list|set-preset|toggle|clear>` *(Server Admin / `Manage Server` required)*\n"
+          "• `/ranks list [role] [repo]` — List configured role rules, or inspect all 7 ON/OFF flags for one role.\n"
+          "• `/ranks set-preset role:<@Role> preset:<maintainer|triage|creator|restricted> [repo]` — Apply a rank preset.\n"
+          "• `/ranks toggle role:<@Role> permission:<flag> allowed:<true|false> [repo]` — Allow/deny one flag.\n"
+          "• `/ranks clear role:<@Role> [repo]` — Remove the rule for that role.";
   }
 
   event.reply(dpp::message(msg).set_flags(dpp::m_ephemeral));
@@ -2102,6 +2658,14 @@ void SyncCoordinator::on_discord_thread_create(const DiscordThreadEvent& event) 
       enqueue_reject_and_archive(msg.str());
       return;
     }
+  }
+
+  if (event.owner_id != 0 &&
+      !member_has_bot_perm_message(event.guild_id, event.owner_id, false, {},
+                                   BotPerm::CreateIssues, target_repo)) {
+    enqueue_reject_and_archive("You don't have the `create_issues` permission to open issues for `" +
+                               target_repo + "` from Discord. Archiving this thread.");
+    return;
   }
 
   std::lock_guard<std::mutex> lock(pending_mtx_);
@@ -2221,11 +2785,25 @@ void SyncCoordinator::on_discord_message_create(const DiscordMessageEvent& event
     return;
   }
   bool is_creating = false;
+  std::string pending_repo;
   if (!thread_opt.has_value()) {
     std::lock_guard<std::mutex> lock(pending_mtx_);
     is_creating = creating_threads_.count(event.channel_id) > 0;
+    if (auto it = pending_thread_creates_.find(event.channel_id);
+        it != pending_thread_creates_.end()) {
+      pending_repo = it->second.repo_full_name;
+    }
   }
   if (!thread_opt.has_value() && !is_creating) {
+    return;
+  }
+
+  const uint64_t msg_guild_id =
+      event.guild_id != 0 ? event.guild_id : (thread_opt ? thread_opt->guild_id : 0);
+  const std::string& target_repo =
+      thread_opt.has_value() ? thread_opt->repo_full_name : pending_repo;
+  if (!member_has_bot_perm_message(msg_guild_id, event.author_id, event.author_has_roles,
+                                   event.author_roles, BotPerm::SyncComments, target_repo)) {
     return;
   }
 

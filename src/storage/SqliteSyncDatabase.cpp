@@ -337,6 +337,17 @@ void SqliteSyncDatabase::initialize() {
       last_github_synced_at INTEGER NOT NULL DEFAULT 0
     );
 
+    CREATE TABLE IF NOT EXISTS role_permissions (
+      guild_id INTEGER NOT NULL,
+      role_id INTEGER NOT NULL,
+      repo_full_name TEXT NOT NULL DEFAULT '',
+      allow_mask INTEGER NOT NULL DEFAULT 0,
+      deny_mask INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (guild_id, role_id, repo_full_name)
+    );
+    CREATE INDEX IF NOT EXISTS idx_role_perms_guild ON role_permissions(guild_id);
+
     CREATE TABLE IF NOT EXISTS outbox_jobs (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       ordering_key TEXT NOT NULL,
@@ -1333,6 +1344,65 @@ void SqliteSyncDatabase::upsert_repo_sync_checkpoint(const std::string& repo_ful
   st.bind_text(1, repo_full_name);
   st.bind_int64(2, epoch_sec);
   st.step_done();
+}
+
+void SqliteSyncDatabase::upsert_role_permission(const RolePermissionRule& rule) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  const int64_t updated_at = rule.updated_at != 0 ? rule.updated_at : std::time(nullptr);
+  Statement st(db_, R"sql(
+    INSERT INTO role_permissions
+      (guild_id, role_id, repo_full_name, allow_mask, deny_mask, updated_at)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+    ON CONFLICT(guild_id, role_id, repo_full_name) DO UPDATE SET
+      allow_mask = excluded.allow_mask,
+      deny_mask = excluded.deny_mask,
+      updated_at = excluded.updated_at;
+  )sql");
+  st.bind_uint64(1, rule.guild_id);
+  st.bind_uint64(2, rule.role_id);
+  st.bind_text(3, rule.repo_full_name);
+  st.bind_int64(4, static_cast<int64_t>(rule.allow_mask));
+  st.bind_int64(5, static_cast<int64_t>(rule.deny_mask));
+  st.bind_int64(6, updated_at);
+  st.step_done();
+}
+
+void SqliteSyncDatabase::delete_role_permission(uint64_t guild_id,
+                                                uint64_t role_id,
+                                                const std::string& repo_full_name) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  Statement st(db_, R"sql(
+    DELETE FROM role_permissions
+    WHERE guild_id = ?1 AND role_id = ?2 AND repo_full_name = ?3;
+  )sql");
+  st.bind_uint64(1, guild_id);
+  st.bind_uint64(2, role_id);
+  st.bind_text(3, repo_full_name);
+  st.step_done();
+}
+
+std::vector<RolePermissionRule> SqliteSyncDatabase::find_role_permissions_by_guild(
+    uint64_t guild_id) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  Statement st(db_, R"sql(
+    SELECT guild_id, role_id, repo_full_name, allow_mask, deny_mask, updated_at
+    FROM role_permissions
+    WHERE guild_id = ?1
+    ORDER BY role_id ASC, repo_full_name ASC;
+  )sql");
+  st.bind_uint64(1, guild_id);
+  std::vector<RolePermissionRule> result;
+  while (st.step_row()) {
+    RolePermissionRule r;
+    r.guild_id = st.col_uint64(0);
+    r.role_id = st.col_uint64(1);
+    r.repo_full_name = st.col_text(2);
+    r.allow_mask = static_cast<uint32_t>(st.col_int64(3));
+    r.deny_mask = static_cast<uint32_t>(st.col_int64(4));
+    r.updated_at = st.col_int64(5);
+    result.push_back(std::move(r));
+  }
+  return result;
 }
 
 }  // namespace syncbot

@@ -10,6 +10,7 @@
 #include "models/ChannelRoute.hpp"
 #include "models/OutboxJob.hpp"
 #include "models/RepoBinding.hpp"
+#include "models/RolePermission.hpp"
 #include "models/SyncedTypes.hpp"
 
 namespace syncbot {
@@ -91,6 +92,13 @@ public:
   virtual void upsert_linked_user(const LinkedGitHubUser& user) = 0;
   virtual std::optional<LinkedGitHubUser> find_linked_user(uint64_t discord_user_id) = 0;
   virtual void delete_linked_user(uint64_t discord_user_id) = 0;
+
+  // Guild role permissions (/ranks)
+  virtual void upsert_role_permission(const RolePermissionRule& rule) = 0;
+  virtual void delete_role_permission(uint64_t guild_id,
+                                      uint64_t role_id,
+                                      const std::string& repo_full_name) = 0;
+  virtual std::vector<RolePermissionRule> find_role_permissions_by_guild(uint64_t guild_id) = 0;
 
   // Incremental recovery checkpoints
   virtual int64_t get_repo_sync_checkpoint(const std::string& repo_full_name) = 0;

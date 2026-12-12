@@ -48,6 +48,7 @@ A native C++20 daemon built with [D++](https://github.com/brainboxdotcc/DPP) tha
 | **User Attribution (`/link` + Webhooks)** | GitHub comments mirror to Discord via channel webhooks with the author's GitHub username and avatar; Discord replies post under the user's linked GitHub OAuth account (falling back to attribution header if unlinked). |
 | **Edit, Delete & State Mirroring** | Editing or deleting messages/comments, closing/reopening (`/close`, `/reopen`, or archiving/unarchiving threads), and title renames sync in both directions. |
 | **Workflow & Label Sync (`/mark`)** | Syncs GitHub labels with Discord Forum tags (auto-creating missing tags up to Discord's 20-tag forum limit) and adds workflow helpers (`todo`, `in progress`, `in review`, `duplicate`). |
+| **Discord Rank Permissions (`/ranks`)** | Assign named rank presets (`maintainer`, `triage`, `creator`, `restricted`) or toggle any of the 7 individual flags per Discord role, server-wide or per-repository (`owner/repo`). |
 | **Rich Formatting & Image Ordering** | Translates Discord and GitHub Markdown (`\|\|spoilers\|\|` ↔ `<details>`, mentions, task lists, relative repo URLs, HTML `<img>` blocks, code blocks) and splits oversized content safely. |
 | **Durable FIFO Outbox Queue** | Persists outbound API operations in SQLite `outbox_jobs` with per-key ordering, rate-limit `Retry-After` handling, and exponential backoff. |
 | **Incremental Outage Recovery** | Automatically catches up missed GitHub events (`?since=`) and Discord messages/thread updates (`after=`) on startup, reconnect, and every 5 minutes without bulk-importing old repo history. |
@@ -56,7 +57,7 @@ A native C++20 daemon built with [D++](https://github.com/brainboxdotcc/DPP) tha
 
 - **Shared vs. Separate Forums:** If Issues and PRs share the same Forum channel, thread titles are prefixed `[Issue #12]` and `[PR #15]` (otherwise `[#12]`). Creating a manual thread inside a PR-only Forum automatically notices and archives the thread since PRs require a Git branch on GitHub.
 - **Duplicate Marking:** Running `/mark status:duplicate duplicate_of:<issue|#thread>` closes the issue with `state_reason: "duplicate"`, posts a clickable `Duplicate of #...` link on GitHub, and posts a clickable `<#thread_id>` reference in Discord.
-- **Permission Checks:** Destructive/admin commands (`/bind`, `/unbind`, `/status`, `/import`) require `Manage Server` (`MANAGE_GUILD`). Thread workflow commands (`/mark`, `/close`, `/reopen`) allow the original thread/issue creator or users with `Manage Threads`.
+- **Permission Checks (`/ranks`):** Server Owners, `Administrator`, and `Manage Server` (`MANAGE_GUILD`) always retain full access and control `/ranks`. Out of the box, `@everyone` can create issues (`create_issues`), triage their own threads (`triage_own`), and sync thread replies (`sync_comments`), while administrative/triage-any actions (`manage_bindings`, `import`, `view_status`, `triage_any`) can be delegated to any Discord role (server-wide or per-repo) via `/ranks`. Direct Discord UI thread edits/closes remain unrestricted; only bot commands and Discord → GitHub creation/comment sync are gated by `/ranks`.
 
 ---
 
@@ -129,15 +130,16 @@ When a Discord server has only **one** bound repository, `repo` options are auto
 
 | Command | Options | Permissions | Description |
 | --- | --- | --- | --- |
-| `/bind` | `repo`, `[issues_channel]`, `[prs_channel]`, `[auth]` | `Manage Server` | Links a GitHub `owner/repo` to Forum channel(s). App mode sends an ephemeral OAuth verification link; PAT mode verifies host token write access directly. |
-| `/unbind` | `[repo]`, `[channel]`, `[target: all \| issues \| prs]`, `[cleanup: keep \| archive \| delete]` | `Manage Server` | Removes Issues, PRs, or all routes for a repo/Forum channel. Supports keeping threads paused (`keep`, default), archiving/locking them (`archive`), or deleting them (`delete`). Re-binding kept/archived routes resyncs with GitHub. |
+| `/bind` | `repo`, `[issues_channel]`, `[prs_channel]`, `[auth]` | `manage_bindings` (Admin default) | Links a GitHub `owner/repo` to Forum channel(s). App mode sends an ephemeral OAuth verification link; PAT mode verifies host token write access directly. |
+| `/unbind` | `[repo]`, `[channel]`, `[target: all \| issues \| prs]`, `[cleanup: keep \| archive \| delete]` | `manage_bindings` (Admin default) | Removes Issues, PRs, or all routes for a repo/Forum channel. Supports keeping threads paused (`keep`, default), archiving/locking them (`archive`), or deleting them (`delete`). Re-binding kept/archived routes resyncs with GitHub. |
 | `/link` | `[action: connect \| status \| unlink]` | Everyone | Connects your GitHub account via OAuth so your Discord issues and replies post natively under your GitHub profile. |
-| `/create` | `title`, `[body]`, `[status]`, `[repo]` | Everyone | Opens a new GitHub Issue and creates its paired Discord Forum thread (response stays ephemeral to you). |
-| `/mark` | `status`, `[target]`, `[duplicate_of]`, `[repo]` | Creator or `Manage Threads` | Updates workflow label (`todo`, `in progress`, `in review`) or closes as `duplicate` with cross-linked Discord thread notice. |
-| `/close` | `[reason: completed \| not_planned \| duplicate]` | Creator or `Manage Threads` | Closes the linked GitHub Issue/PR and archives/locks the Discord thread. |
-| `/reopen` | — | Creator or `Manage Threads` | Reopens the linked GitHub Issue/PR and unarchives/unlocks the Discord thread. |
-| `/status` | — | `Manage Server` | Displays bound repositories, Forum routes, auth configuration health, pending/failed outbox counts, and recent job errors. |
-| `/import` | `[repo]`, `[state: open \| closed \| all]`, `[limit]` | `Manage Server` | Backfills up to 100 existing Issues/PRs (and their missing comments) into the bound Forum channels. |
+| `/create` | `title`, `[body]`, `[status]`, `[repo]` | `create_issues` (`@everyone` default) | Opens a new GitHub Issue and creates its paired Discord Forum thread (response stays ephemeral to you). |
+| `/mark` | `status`, `[target]`, `[duplicate_of]`, `[repo]` | Creator (`triage_own`) or `triage_any` | Updates workflow label (`todo`, `in progress`, `in review`) or closes as `duplicate` with cross-linked Discord thread notice. |
+| `/close` | `[reason: completed \| not_planned \| duplicate]` | Creator (`triage_own`) or `triage_any` | Closes the linked GitHub Issue/PR and archives/locks the Discord thread. |
+| `/reopen` | — | Creator (`triage_own`) or `triage_any` | Reopens the linked GitHub Issue/PR and unarchives/unlocks the Discord thread. |
+| `/status` | — | `view_status` (Admin default) | Displays bound repositories, Forum routes, auth configuration health, pending/failed outbox counts, and recent job errors. |
+| `/import` | `[repo]`, `[state: open \| closed \| all]`, `[limit]` | `import` (Admin default) | Backfills up to 100 existing Issues/PRs (and their missing comments) into the bound Forum channels. |
+| `/ranks` | `<list \| set-preset \| toggle \| clear>` | `Manage Server` | Configures role/rank presets (`maintainer`, `triage`, `creator`, `restricted`) or individual permission flags (`[repo]` scoped or server-wide), and inspects ON/OFF flags per role. |
 | `/help` | `[command]` | Everyone | Shows ephemeral command usage and setup notes. |
 
 ---

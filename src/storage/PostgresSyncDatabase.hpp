@@ -102,6 +102,12 @@ public:
   std::optional<LinkedGitHubUser> find_linked_user(uint64_t discord_user_id) override;
   void delete_linked_user(uint64_t discord_user_id) override;
 
+  void upsert_role_permission(const RolePermissionRule& rule) override;
+  void delete_role_permission(uint64_t guild_id,
+                              uint64_t role_id,
+                              const std::string& repo_full_name) override;
+  std::vector<RolePermissionRule> find_role_permissions_by_guild(uint64_t guild_id) override;
+
   int64_t get_repo_sync_checkpoint(const std::string& repo_full_name) override;
   void upsert_repo_sync_checkpoint(const std::string& repo_full_name,
                                    int64_t epoch_sec) override;

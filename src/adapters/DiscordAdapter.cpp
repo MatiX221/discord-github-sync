@@ -130,6 +130,10 @@ DiscordMessageEvent to_discord_message_event(const dpp::message& msg) {
   }
   ev.content = msg.content;
   ev.attachments = convert_attachments(msg.attachments);
+  if (!msg.member.get_roles().empty() || msg.member.user_id != 0 || msg.member.guild_id != 0) {
+    ev.author_has_roles = true;
+    ev.author_roles = convert_snowflakes(msg.member.get_roles());
+  }
   return ev;
 }
 
@@ -938,6 +942,74 @@ std::optional<std::vector<DiscordThreadEvent>> DiscordAdapter::get_active_thread
     return std::nullopt;
   }
   return future.get();
+}
+
+DiscordMemberContext DiscordAdapter::get_member_context(
+    uint64_t guild_id,
+    uint64_t user_id,
+    bool has_hinted_roles,
+    const std::vector<uint64_t>& hinted_roles) {
+  DiscordMemberContext ctx;
+  if (guild_id == 0 || user_id == 0) {
+    return ctx;
+  }
+
+  dpp::guild_member gm;
+  bool have_member = false;
+  if (has_hinted_roles) {
+    std::vector<dpp::snowflake> role_sfs;
+    role_sfs.reserve(hinted_roles.size());
+    for (uint64_t rid : hinted_roles) {
+      role_sfs.emplace_back(rid);
+    }
+    gm.guild_id = dpp::snowflake(guild_id);
+    gm.user_id = dpp::snowflake(user_id);
+    gm.set_roles(role_sfs);
+    ctx.role_ids = hinted_roles;
+    have_member = true;
+  } else {
+    auto cached = dpp::find_guild_member(dpp::snowflake(guild_id), dpp::snowflake(user_id));
+    if (cached.user_id != 0) {
+      gm = std::move(cached);
+      ctx.role_ids = convert_snowflakes(gm.get_roles());
+      have_member = true;
+    } else {
+      auto promise = std::make_shared<std::promise<std::optional<dpp::guild_member>>>();
+      auto future = promise->get_future();
+      cluster_.guild_get_member(
+          dpp::snowflake(guild_id), dpp::snowflake(user_id),
+          [promise](const dpp::confirmation_callback_t& cc) {
+            std::optional<dpp::guild_member> out;
+            if (!cc.is_error()) {
+              out = std::get<dpp::guild_member>(cc.value);
+            }
+            try {
+              promise->set_value(std::move(out));
+            } catch (const std::future_error&) {
+            }
+          });
+      if (future.wait_for(kDiscordRestTimeout) == std::future_status::ready) {
+        if (auto fetched = future.get(); fetched.has_value()) {
+          gm = std::move(*fetched);
+          ctx.role_ids = convert_snowflakes(gm.get_roles());
+          have_member = true;
+        }
+      }
+    }
+  }
+
+  if (auto* g = dpp::find_guild(dpp::snowflake(guild_id))) {
+    if (g->owner_id == dpp::snowflake(user_id)) {
+      ctx.is_guild_admin = true;
+    } else if (have_member) {
+      const dpp::permission perms = g->base_permissions(gm);
+      if (perms.can(dpp::p_administrator) || perms.can(dpp::p_manage_guild)) {
+        ctx.is_guild_admin = true;
+      }
+    }
+  }
+
+  return ctx;
 }
 
 }  // namespace syncbot

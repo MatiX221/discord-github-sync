@@ -47,6 +47,13 @@ struct DiscordMessageEvent {
   std::optional<uint64_t> reply_to_channel_id;
   std::string content;
   std::vector<DiscordAttachmentRef> attachments;
+  std::vector<uint64_t> author_roles;
+  bool author_has_roles = false;
+};
+
+struct DiscordMemberContext {
+  bool is_guild_admin = false;
+  std::vector<uint64_t> role_ids;
 };
 
 struct DiscordMessageDeleteEvent {
@@ -161,6 +168,11 @@ public:
   std::optional<std::string> resolve_username(uint64_t user_id) const;
   std::optional<std::string> resolve_channel_name(uint64_t channel_id) const;
   std::optional<std::string> resolve_role_name(uint64_t role_id) const;
+  DiscordMemberContext get_member_context(
+      uint64_t guild_id,
+      uint64_t user_id,
+      bool has_hinted_roles = false,
+      const std::vector<uint64_t>& hinted_roles = {});
 
   dpp::cluster& cluster() noexcept { return cluster_; }
 
