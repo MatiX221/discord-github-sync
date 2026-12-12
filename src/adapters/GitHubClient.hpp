@@ -198,6 +198,12 @@ public:
       std::optional<int64_t> installation_id,
       const std::optional<std::string>& user_token_override = std::nullopt);
 
+  std::optional<GitHubIssueSummary> get_issue(const std::string& repo_full_name,
+                                              int number,
+                                              std::optional<AuthMode> mode,
+                                              std::optional<int64_t> installation_id,
+                                              bool* not_found_out = nullptr);
+
   std::vector<GitHubIssueSummary> list_issues(const std::string& repo_full_name,
                                               const std::string& state,
                                               int limit,

@@ -1129,6 +1129,27 @@ std::vector<SyncedThread> PostgresSyncDatabase::find_threads_by_issue(
   return out;
 }
 
+std::vector<SyncedThread> PostgresSyncDatabase::find_threads_by_forum(
+    uint64_t forum_channel_id) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  ensure_connected();
+
+  PgParams p;
+  p.add_uint64(forum_channel_id);
+  const PgResultPtr res = p.exec(impl_->conn, R"sql(
+    SELECT thread_id, guild_id, forum_channel_id, repo_full_name, number, entity_type, state,
+           title, applied_tags_json, creator_discord_id, last_discord_message_id, head_sha
+    FROM synced_threads
+    WHERE forum_channel_id = $1
+  )sql");
+  std::vector<SyncedThread> out;
+  out.reserve(static_cast<std::size_t>(res.rows()));
+  for (int i = 0; i < res.rows(); ++i) {
+    out.push_back(read_thread(res, i));
+  }
+  return out;
+}
+
 std::vector<SyncedThread> PostgresSyncDatabase::find_threads_by_guild(uint64_t guild_id,
                                                                       size_t limit) {
   std::lock_guard<std::mutex> lock(mtx_);

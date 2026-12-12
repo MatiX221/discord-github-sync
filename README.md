@@ -130,7 +130,7 @@ When a Discord server has only **one** bound repository, `repo` options are auto
 | Command | Options | Permissions | Description |
 | --- | --- | --- | --- |
 | `/bind` | `repo`, `[issues_channel]`, `[prs_channel]`, `[auth]` | `Manage Server` | Links a GitHub `owner/repo` to Forum channel(s). App mode sends an ephemeral OAuth verification link; PAT mode verifies host token write access directly. |
-| `/unbind` | `[repo]`, `[target: all \| issues \| prs]` | `Manage Server` | Disables or removes Issues, PRs, or all routing for a repository. |
+| `/unbind` | `[repo]`, `[channel]`, `[target: all \| issues \| prs]`, `[cleanup: keep \| archive \| delete]` | `Manage Server` | Removes Issues, PRs, or all routes for a repo/Forum channel. Supports keeping threads paused (`keep`, default), archiving/locking them (`archive`), or deleting them (`delete`). Re-binding kept/archived routes resyncs with GitHub. |
 | `/link` | `[action: connect \| status \| unlink]` | Everyone | Connects your GitHub account via OAuth so your Discord issues and replies post natively under your GitHub profile. |
 | `/create` | `title`, `[body]`, `[status]`, `[repo]` | Everyone | Opens a new GitHub Issue and creates its paired Discord Forum thread (response stays ephemeral to you). |
 | `/mark` | `status`, `[target]`, `[duplicate_of]`, `[repo]` | Creator or `Manage Threads` | Updates workflow label (`todo`, `in progress`, `in review`) or closes as `duplicate` with cross-linked Discord thread notice. |

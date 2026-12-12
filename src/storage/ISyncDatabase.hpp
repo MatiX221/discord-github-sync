@@ -60,6 +60,7 @@ public:
                                                            uint64_t forum_channel_id) = 0;
   virtual std::vector<SyncedThread> find_threads_by_issue(const std::string& repo_full_name,
                                                           int number) = 0;
+  virtual std::vector<SyncedThread> find_threads_by_forum(uint64_t forum_channel_id) = 0;
   virtual std::vector<SyncedThread> find_threads_by_guild(uint64_t guild_id,
                                                           size_t limit = 50) = 0;
   virtual std::vector<SyncedThread> find_open_threads(size_t limit = 200) = 0;

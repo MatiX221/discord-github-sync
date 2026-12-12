@@ -817,6 +817,21 @@ std::vector<SyncedThread> SqliteSyncDatabase::find_threads_by_issue(
   return result;
 }
 
+std::vector<SyncedThread> SqliteSyncDatabase::find_threads_by_forum(uint64_t forum_channel_id) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  Statement st(db_, R"sql(
+    SELECT thread_id, guild_id, forum_channel_id, repo_full_name, number, entity_type, state, title, applied_tags_json, creator_discord_id, last_discord_message_id, head_sha
+    FROM synced_threads
+    WHERE forum_channel_id = ?1;
+  )sql");
+  st.bind_uint64(1, forum_channel_id);
+  std::vector<SyncedThread> result;
+  while (st.step_row()) {
+    result.push_back(read_thread(st));
+  }
+  return result;
+}
+
 std::vector<SyncedThread> SqliteSyncDatabase::find_threads_by_guild(uint64_t guild_id, size_t limit) {
   std::lock_guard<std::mutex> lock(mtx_);
   Statement st(db_, R"sql(

@@ -1019,6 +1019,26 @@ std::vector<SyncedThread> MongoSyncDatabase::find_threads_by_issue(
   return out;
 }
 
+std::vector<SyncedThread> MongoSyncDatabase::find_threads_by_forum(uint64_t forum_channel_id) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  ensure_ready();
+  auto coll = impl_->collection("synced_threads", config_.database);
+
+  BsonPtr filter(BCON_NEW("forum_channel_id", BCON_INT64(to_i64(forum_channel_id))), &bson_destroy);
+  CursorPtr cur(mongoc_collection_find_with_opts(coll.get(), filter.get(), nullptr, nullptr),
+                &mongoc_cursor_destroy);
+  std::vector<SyncedThread> out;
+  const bson_t* doc = nullptr;
+  while (mongoc_cursor_next(cur.get(), &doc)) {
+    out.push_back(doc_to_thread(doc));
+  }
+  bson_error_t err{};
+  if (mongoc_cursor_error(cur.get(), &err)) {
+    throw std::runtime_error(std::string("MongoDB find_threads_by_forum failed: ") + err.message);
+  }
+  return out;
+}
+
 std::vector<SyncedThread> MongoSyncDatabase::find_threads_by_guild(uint64_t guild_id,
                                                                    size_t limit) {
   std::lock_guard<std::mutex> lock(mtx_);

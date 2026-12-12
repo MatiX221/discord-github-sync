@@ -1347,6 +1347,23 @@ std::vector<SyncedThread> MySqlSyncDatabase::find_threads_by_issue(
   return result;
 }
 
+std::vector<SyncedThread> MySqlSyncDatabase::find_threads_by_forum(uint64_t forum_channel_id) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  ensure_connected();
+  MySqlStmt st(impl_->conn, R"sql(
+    SELECT thread_id, guild_id, forum_channel_id, repo_full_name, number, entity_type, state,
+           title, applied_tags_json, creator_discord_id, last_discord_message_id, head_sha
+    FROM synced_threads
+    WHERE forum_channel_id = ?
+  )sql");
+  st.bind_uint64(1, forum_channel_id);
+  std::vector<SyncedThread> result;
+  for (const auto& row : st.fetch_all()) {
+    result.push_back(read_thread(row));
+  }
+  return result;
+}
+
 std::vector<SyncedThread> MySqlSyncDatabase::find_threads_by_guild(uint64_t guild_id,
                                                                    size_t limit) {
   std::lock_guard<std::mutex> lock(mtx_);

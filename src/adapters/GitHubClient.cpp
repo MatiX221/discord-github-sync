@@ -687,6 +687,32 @@ GitHubCommentSummary parse_comment_summary(const json& item, int fallback_number
 
 }  // namespace
 
+std::optional<GitHubIssueSummary> GitHubClient::get_issue(const std::string& repo_full_name,
+                                                          int number,
+                                                          std::optional<AuthMode> mode,
+                                                          std::optional<int64_t> installation_id,
+                                                          bool* not_found_out) {
+  if (not_found_out != nullptr) {
+    *not_found_out = false;
+  }
+  const std::string path = "/repos/" + repo_full_name + "/issues/" + std::to_string(number);
+  GitHubHttpResult res = request_authed(repo_full_name, path, dpp::m_get, "", mode, installation_id);
+  if (res.status == 404 || res.status == 410) {
+    if (not_found_out != nullptr) {
+      *not_found_out = true;
+    }
+    return std::nullopt;
+  }
+  if (!res.is_success()) {
+    return std::nullopt;
+  }
+  auto parsed = json::parse(res.body, nullptr, false);
+  if (parsed.is_discarded() || !parsed.is_object()) {
+    return std::nullopt;
+  }
+  return parse_issue_summary(parsed);
+}
+
 std::vector<GitHubIssueSummary> GitHubClient::list_issues(const std::string& repo_full_name,
                                                           const std::string& state,
                                                           int limit,

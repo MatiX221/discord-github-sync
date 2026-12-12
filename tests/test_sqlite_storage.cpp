@@ -126,8 +126,22 @@ void test_threads_messages_routes_and_verifications() {
   route.enabled = true;
   db.insert(route);
 
+  syncbot::ChannelRoute issue_route = route;
+  issue_route.entity_type = syncbot::EntityType::Issue;
+  db.insert(issue_route);
+
   assert(db.list_bound_repos() == std::vector<std::string>{"MatiX221/discord-github-sync"});
   assert(db.list_bound_guilds() == std::vector<uint64_t>{10});
+
+  // Deleting PR route keeps Issue route and RepoBinding active.
+  db.delete_route(10, "MatiX221/discord-github-sync", syncbot::EntityType::PullRequest);
+  db.delete_binding_if_unused(10, "MatiX221/discord-github-sync");
+  assert(db.find_binding(10, "MatiX221/discord-github-sync").has_value());
+  assert(db.find_active_routes("MatiX221/discord-github-sync", syncbot::EntityType::PullRequest)
+             .empty());
+  assert(db.find_active_routes("MatiX221/discord-github-sync", syncbot::EntityType::Issue).size() ==
+         1);
+  db.insert(route);
 
   syncbot::SyncedThread th;
   th.thread_id = 5001;
@@ -141,6 +155,10 @@ void test_threads_messages_routes_and_verifications() {
   th.head_sha = "1111111111111111111111111111111111111111";
   th.last_discord_message_id = 9000;
   db.insert(th);
+
+  const auto forum_threads = db.find_threads_by_forum(200);
+  assert(forum_threads.size() == 1);
+  assert(forum_threads.front().thread_id == 5001);
 
   th.head_sha.clear();
   db.update(th);

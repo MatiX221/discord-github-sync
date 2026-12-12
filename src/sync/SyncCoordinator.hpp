@@ -56,6 +56,13 @@ private:
     std::vector<uint64_t> applied_tags;
   };
 
+  struct ReconcileRouteRequest {
+    uint64_t guild_id = 0;
+    std::string repo_full_name;
+    EntityType entity_type = EntityType::Issue;
+    uint64_t forum_channel_id = 0;
+  };
+
   void on_ready(const dpp::ready_t& event);
   void on_slash_command(const dpp::slashcommand_t& event);
   void on_autocomplete(const dpp::autocomplete_t& event);
@@ -133,6 +140,24 @@ private:
       bool strip_workflow,
       const std::optional<std::string>& add_lifecycle_tag,
       const std::vector<std::string>& extra_labels = {});
+  bool is_route_active(uint64_t guild_id,
+                       const std::string& repo_full_name,
+                       EntityType type,
+                       uint64_t forum_channel_id) const;
+  bool is_thread_route_active(const SyncedThread& th) const;
+  void reconcile_forum_thread_titles(uint64_t forum_channel_id);
+  std::vector<ChannelRoute> save_bound_routes(uint64_t guild_id,
+                                              const std::string& repo_full_name,
+                                              std::optional<uint64_t> issues_ch,
+                                              std::optional<uint64_t> prs_ch);
+  void post_github_state_notice(const SyncedThread& th,
+                                const IssueStateChangedEvent& ev,
+                                const std::optional<int>& canonical_issue_num,
+                                bool is_duplicate,
+                                bool merged_pr,
+                                const std::optional<std::vector<uint64_t>>& updated_tags);
+  void process_pending_reconciles();
+  void reconcile_route_from_github(const ReconcileRouteRequest& req);
   void trigger_recovery();
   void recovery_loop();
   void recover_github_deltas();
@@ -159,6 +184,7 @@ private:
   std::thread recovery_thread_;
   bool recovery_stop_ = false;
   bool recovery_requested_ = false;
+  std::vector<ReconcileRouteRequest> pending_reconciles_;
   std::atomic<bool> ready_seen_{false};
   std::unordered_set<std::string> recently_queued_gh_issues_;
   std::unordered_set<std::string> recently_queued_gh_comments_;
