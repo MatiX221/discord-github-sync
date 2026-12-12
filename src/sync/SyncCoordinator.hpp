@@ -81,6 +81,7 @@ private:
   void handle_issue_state_changed(const IssueStateChangedEvent& ev);
   void handle_issue_labels_changed(const IssueLabelsChangedEvent& ev);
   void handle_issue_deleted(const IssueDeletedEvent& ev);
+  void handle_pull_request_synchronized(const PullRequestSynchronizedEvent& ev);
   void handle_comment_created(const CommentCreatedEvent& ev);
   void handle_comment_edited(const CommentEditedEvent& ev);
   void handle_comment_deleted(const CommentDeletedEvent& ev);

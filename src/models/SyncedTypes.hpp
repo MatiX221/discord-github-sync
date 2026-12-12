@@ -31,6 +31,7 @@ struct SyncedThread {
   std::string applied_tags_json = "[]";
   uint64_t creator_discord_id = 0;
   uint64_t last_discord_message_id = 0;
+  std::string head_sha;
 };
 
 struct SyncedMessage {
@@ -89,6 +90,7 @@ struct IssueOpenedEvent {
   std::string html_url;
   std::vector<std::string> labels;
   std::optional<int64_t> installation_id;
+  std::string head_sha;
 };
 
 struct IssueEditedEvent {
@@ -153,6 +155,17 @@ struct CommentDeletedEvent {
   int64_t comment_id = 0;
 };
 
+struct PullRequestSynchronizedEvent {
+  std::string repo_full_name;
+  int number = 0;
+  std::string before_sha;
+  std::string after_sha;
+  std::string head_label;
+  std::string head_owner;
+  std::string actor;
+  std::string actor_url;
+};
+
 struct InstallationEvent {
   int64_t installation_id = 0;
   std::string action;
@@ -166,6 +179,7 @@ using SyncEvent = std::variant<
     IssueStateChangedEvent,
     IssueLabelsChangedEvent,
     IssueDeletedEvent,
+    PullRequestSynchronizedEvent,
     CommentCreatedEvent,
     CommentEditedEvent,
     CommentDeletedEvent,

@@ -2071,6 +2071,8 @@ void SyncCoordinator::handle_sync_event(SyncEvent event) {
           handle_issue_labels_changed(ev);
         } else if constexpr (std::is_same_v<T, IssueDeletedEvent>) {
           handle_issue_deleted(ev);
+        } else if constexpr (std::is_same_v<T, PullRequestSynchronizedEvent>) {
+          handle_pull_request_synchronized(ev);
         } else if constexpr (std::is_same_v<T, CommentCreatedEvent>) {
           handle_comment_created(ev);
         } else if constexpr (std::is_same_v<T, CommentEditedEvent>) {
@@ -2151,6 +2153,7 @@ void SyncCoordinator::enqueue_github_to_discord_issue(const IssueOpenedEvent& ev
       {"body", starter_body},
       {"applied_tags", tag_ids},
       {"content_hash", MarkdownTranslator::content_hash(starter_body)},
+      {"head_sha", ev.head_sha},
   };
   outbox_worker_.enqueue(github_ordering_key(ev.repo_full_name, ev.number, route.forum_channel_id),
                          TargetPlatform::Discord, OutboxAction::CreateThread, payload.dump());
@@ -2454,6 +2457,149 @@ void SyncCoordinator::handle_issue_deleted(const IssueDeletedEvent& ev) {
     outbox_worker_.enqueue(github_ordering_key(ev.repo_full_name, ev.number, th.forum_channel_id),
                            TargetPlatform::Discord, OutboxAction::DeleteDiscordThread,
                            payload.dump());
+  }
+}
+
+void SyncCoordinator::handle_pull_request_synchronized(const PullRequestSynchronizedEvent& ev) {
+  if (ev.after_sha.empty()) {
+    return;
+  }
+
+  auto threads = db_.find_threads_by_issue(ev.repo_full_name, ev.number);
+  std::vector<SyncedThread> open_pr_threads;
+  for (const auto& th : threads) {
+    if (th.entity_type == EntityType::PullRequest && th.state == IssueState::Open) {
+      open_pr_threads.push_back(th);
+    }
+  }
+  if (open_pr_threads.empty()) {
+    return;
+  }
+
+  std::string before_sha = ev.before_sha;
+  if (before_sha.empty()) {
+    before_sha = open_pr_threads.front().head_sha;
+  }
+  if (!before_sha.empty() && before_sha == ev.after_sha) {
+    return;
+  }
+
+  for (auto& th : open_pr_threads) {
+    th.head_sha = ev.after_sha;
+    db_.update(th);
+  }
+
+  auto short_sha = [](std::string_view sha) {
+    return std::string(sha.substr(0, std::min<std::size_t>(7, sha.size())));
+  };
+  auto commit_url = [&](std::string_view sha) {
+    return "https://github.com/" + ev.repo_full_name + "/commit/" + std::string(sha);
+  };
+  auto first_commit_line = [](std::string_view msg) {
+    const auto nl = msg.find_first_of("\r\n");
+    std::string line(nl == std::string_view::npos ? msg : msg.substr(0, nl));
+    line = trim_ascii(line);
+    for (char& ch : line) {
+      if (ch == '`') ch = '\'';
+    }
+    if (line.size() > 72) {
+      line.resize(69);
+      line += "...";
+    }
+    return line;
+  };
+
+  const std::string branch_md =
+      !ev.head_label.empty() ? ("`" + ev.head_label + "`") : "the PR branch";
+
+  std::string notice;
+  if (before_sha.empty()) {
+    const std::string actor_md = format_github_actor_link(ev.actor, ev.actor_url);
+    const std::string who = actor_md.empty() ? "Someone" : actor_md;
+    notice = who + " pushed commits to " + branch_md + " ([`" + short_sha(ev.after_sha) +
+             "`](<" + commit_url(ev.after_sha) + ">))";
+  } else {
+    const auto [mode, inst_id] =
+        resolve_repo_auth(open_pr_threads.front().guild_id, ev.repo_full_name);
+
+    std::string repo_owner;
+    if (const auto slash = ev.repo_full_name.find('/'); slash != std::string::npos) {
+      repo_owner = ev.repo_full_name.substr(0, slash);
+    }
+    const bool is_fork = !ev.head_owner.empty() && ev.head_owner != repo_owner;
+    const std::string before_ref = is_fork ? (ev.head_owner + ":" + before_sha) : before_sha;
+    const std::string after_ref = is_fork ? (ev.head_owner + ":" + ev.after_sha) : ev.after_sha;
+
+    GitHubCompareResult cmp = github_client_.compare_commits(
+        ev.repo_full_name, before_ref, after_ref, mode, inst_id);
+    if (cmp.not_found && is_fork) {
+      cmp = github_client_.compare_commits(
+          ev.repo_full_name, before_sha, ev.after_sha, mode, inst_id);
+    }
+
+    std::string actor = ev.actor;
+    std::string actor_url = ev.actor_url;
+    if (actor.empty() && cmp.ok && !cmp.commits.empty() && !cmp.commits.back().author.empty()) {
+      actor = cmp.commits.back().author;
+    }
+    const std::string actor_md = format_github_actor_link(actor, actor_url);
+    const std::string who = actor_md.empty() ? "Someone" : actor_md;
+
+    if (cmp.ok && cmp.status == "ahead") {
+      const int count =
+          cmp.total_commits > 0 ? cmp.total_commits : static_cast<int>(cmp.commits.size());
+      if (count <= 0) {
+        notice = who + " pushed to " + branch_md + " ([`" + short_sha(ev.after_sha) + "`](<" +
+                 commit_url(ev.after_sha) + ">))";
+      } else {
+        notice = who + " pushed " + std::to_string(count) +
+                 (count == 1 ? " commit" : " commits") + " to " + branch_md + ":";
+        const std::size_t limit = std::min<std::size_t>(cmp.commits.size(), 8);
+        for (std::size_t i = 0; i < limit; ++i) {
+          const auto& c = cmp.commits[i];
+          const std::string c_url = c.html_url.empty() ? commit_url(c.sha) : c.html_url;
+          const std::string summary = first_commit_line(c.message);
+          std::string line = "\n• [`" + short_sha(c.sha) + "`](<" + c_url + ">)";
+          if (!summary.empty()) {
+            line += " " + summary;
+          }
+          if (notice.size() + line.size() > 1800) {
+            break;
+          }
+          notice += line;
+        }
+        if (count > static_cast<int>(limit)) {
+          notice += "\n… and " + std::to_string(count - static_cast<int>(limit)) + " more";
+          if (!cmp.html_url.empty()) {
+            notice += " ([View diff](<" + cmp.html_url + ">))";
+          }
+        }
+      }
+    } else if (cmp.not_found || (cmp.ok && cmp.status != "ahead")) {
+      const std::string before_md =
+          "[`" + short_sha(before_sha) + "`](<" + commit_url(before_sha) + ">)";
+      const std::string after_md =
+          "[`" + short_sha(ev.after_sha) + "`](<" + commit_url(ev.after_sha) + ">)";
+      notice = who + " **force-pushed** the " + branch_md + " branch from " + before_md +
+               " to " + after_md;
+      if (cmp.ok && !cmp.html_url.empty()) {
+        notice += " ([Compare](<" + cmp.html_url + ">))";
+      }
+    } else {
+      notice = who + " updated " + branch_md + " to [`" + short_sha(ev.after_sha) + "`](<" +
+               commit_url(ev.after_sha) + ">) (from `" + short_sha(before_sha) + "`).";
+    }
+  }
+
+  for (const auto& th : open_pr_threads) {
+    json msg_payload = {
+        {"thread_id", th.thread_id},
+        {"forum_channel_id", th.forum_channel_id},
+        {"content", notice},
+    };
+    outbox_worker_.enqueue(github_ordering_key(ev.repo_full_name, ev.number, th.forum_channel_id),
+                           TargetPlatform::Discord, OutboxAction::PostDiscordMessage,
+                           msg_payload.dump());
   }
 }
 
@@ -3024,6 +3170,7 @@ JobExecutionResult SyncCoordinator::run_create_thread(const OutboxJob& job) {
   th.title = title;
   th.applied_tags_json = TagSyncMapper::serialize_tags_json(tags);
   th.last_discord_message_id = (res.starter_message_id != 0) ? res.starter_message_id : res.thread_id;
+  th.head_sha = p.value("head_sha", "");
   db_.insert(th);
 
   if (res.starter_message_id != 0) {
@@ -3380,7 +3527,8 @@ void SyncCoordinator::recover_github_deltas() {
                             item.author_avatar_url,
                             item.html_url,
                             std::move(open_labels),
-                            inst_id};
+                            inst_id,
+                            std::string{}};
         enqueue_github_to_discord_issue(ev, route);
 
         if (item.state == IssueState::Closed) {
@@ -3427,6 +3575,38 @@ void SyncCoordinator::recover_github_deltas() {
           }
         }
         handle_issue_state_changed(sev);
+
+        if (item.entity_type == EntityType::PullRequest && item.state == IssueState::Open) {
+          if (auto pr_info = github_client_.get_pull_request_merge_info(
+                  repo, item.number, mode, inst_id);
+              pr_info.has_value() && !pr_info->head_sha.empty()) {
+            const auto existing_threads = db_.find_threads_by_issue(repo, item.number);
+            std::string known_before;
+            bool seeded_empty = false;
+            for (auto th : existing_threads) {
+              if (th.entity_type != EntityType::PullRequest || th.state != IssueState::Open) {
+                continue;
+              }
+              if (th.head_sha.empty()) {
+                th.head_sha = pr_info->head_sha;
+                db_.update(th);
+                seeded_empty = true;
+              } else if (known_before.empty()) {
+                known_before = th.head_sha;
+              }
+            }
+            if (!seeded_empty && !known_before.empty() && known_before != pr_info->head_sha) {
+              PullRequestSynchronizedEvent syn;
+              syn.repo_full_name = repo;
+              syn.number = item.number;
+              syn.before_sha = known_before;
+              syn.after_sha = pr_info->head_sha;
+              syn.head_label = pr_info->head_label;
+              syn.head_owner = pr_info->head_owner;
+              handle_pull_request_synchronized(syn);
+            }
+          }
+        }
       }
     }
 

@@ -487,7 +487,79 @@ std::optional<GitHubPullRequestMergeInfo> GitHubClient::get_pull_request_merge_i
       info.base_branch_label = parsed["base"].value("ref", "");
     }
   }
+  if (parsed.contains("head") && parsed["head"].is_object()) {
+    const auto& head = parsed["head"];
+    info.head_sha = head.value("sha", "");
+    info.head_label = head.value("label", "");
+    if (info.head_label.empty()) {
+      info.head_label = head.value("ref", "");
+    }
+    if (head.contains("repo") && head["repo"].is_object() &&
+        head["repo"].contains("owner") && head["repo"]["owner"].is_object()) {
+      info.head_owner = head["repo"]["owner"].value("login", "");
+    } else if (head.contains("user") && head["user"].is_object()) {
+      info.head_owner = head["user"].value("login", "");
+    }
+  }
   return info;
+}
+
+GitHubCompareResult GitHubClient::compare_commits(const std::string& repo_full_name,
+                                                  const std::string& before_ref,
+                                                  const std::string& after_ref,
+                                                  std::optional<AuthMode> mode,
+                                                  std::optional<int64_t> installation_id) {
+  GitHubCompareResult out;
+  if (before_ref.empty() || after_ref.empty()) {
+    return out;
+  }
+  const std::string path = "/repos/" + repo_full_name + "/compare/" + url_encode(before_ref) +
+                           "..." + url_encode(after_ref);
+  GitHubHttpResult res =
+      request_authed(repo_full_name, path, dpp::m_get, "", mode, installation_id);
+  if (res.status == 404) {
+    out.not_found = true;
+    return out;
+  }
+  if (!res.is_success()) {
+    return out;
+  }
+  auto parsed = json::parse(res.body, nullptr, false);
+  if (parsed.is_discarded() || !parsed.is_object()) {
+    return out;
+  }
+
+  out.ok = true;
+  out.status = parsed.value("status", "");
+  out.ahead_by = parsed.value("ahead_by", 0);
+  out.behind_by = parsed.value("behind_by", 0);
+  out.total_commits = parsed.value("total_commits", 0);
+  out.html_url = parsed.value("html_url", "");
+
+  if (parsed.contains("commits") && parsed["commits"].is_array()) {
+    for (const auto& c : parsed["commits"]) {
+      if (!c.is_object()) continue;
+      GitHubCompareCommit gc;
+      gc.sha = c.value("sha", "");
+      gc.html_url = c.value("html_url", "");
+      if (c.contains("commit") && c["commit"].is_object()) {
+        if (c["commit"].contains("message") && c["commit"]["message"].is_string()) {
+          gc.message = c["commit"]["message"].get<std::string>();
+        }
+        if (c["commit"].contains("author") && c["commit"]["author"].is_object()) {
+          gc.author = c["commit"]["author"].value("name", "");
+        }
+      }
+      if (c.contains("author") && c["author"].is_object()) {
+        std::string login = c["author"].value("login", "");
+        if (!login.empty()) {
+          gc.author = std::move(login);
+        }
+      }
+      out.commits.push_back(std::move(gc));
+    }
+  }
+  return out;
 }
 
 GitHubCommentCreateResult GitHubClient::create_comment(

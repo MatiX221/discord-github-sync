@@ -73,6 +73,27 @@ struct GitHubPullRequestMergeInfo {
   std::string merged_by_url;
   std::string merge_commit_sha;
   std::string base_branch_label;
+  std::string head_sha;
+  std::string head_label;
+  std::string head_owner;
+};
+
+struct GitHubCompareCommit {
+  std::string sha;
+  std::string html_url;
+  std::string message;
+  std::string author;
+};
+
+struct GitHubCompareResult {
+  bool ok = false;
+  bool not_found = false;
+  std::string status;
+  int ahead_by = 0;
+  int behind_by = 0;
+  int total_commits = 0;
+  std::string html_url;
+  std::vector<GitHubCompareCommit> commits;
 };
 
 struct GitHubCommentSummary {
@@ -147,6 +168,12 @@ public:
       int number,
       std::optional<AuthMode> mode,
       std::optional<int64_t> installation_id);
+
+  GitHubCompareResult compare_commits(const std::string& repo_full_name,
+                                      const std::string& before_ref,
+                                      const std::string& after_ref,
+                                      std::optional<AuthMode> mode,
+                                      std::optional<int64_t> installation_id);
 
   GitHubCommentCreateResult create_comment(
       const std::string& repo_full_name,

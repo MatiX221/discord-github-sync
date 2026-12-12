@@ -430,6 +430,7 @@ SyncedThread read_thread(const MySqlRow& row) {
   t.applied_tags_json = row.col_text(8);
   t.creator_discord_id = row.col_uint64(9);
   t.last_discord_message_id = row.col_uint64(10);
+  t.head_sha = row.col_text(11);
   return t;
 }
 
@@ -742,6 +743,7 @@ void MySqlSyncDatabase::initialize() {
           applied_tags_json TEXT NOT NULL,
           creator_discord_id BIGINT UNSIGNED NOT NULL DEFAULT 0,
           last_discord_message_id BIGINT UNSIGNED NOT NULL DEFAULT 0,
+          head_sha VARCHAR(64) NOT NULL DEFAULT '',
           UNIQUE KEY uq_threads_repo_num_forum (repo_full_name, number, forum_channel_id),
           INDEX idx_threads_repo_num (repo_full_name, number),
           INDEX idx_threads_guild (guild_id),
@@ -838,6 +840,9 @@ void MySqlSyncDatabase::initialize() {
       "synced_threads", "last_discord_message_id",
       "ALTER TABLE synced_threads ADD COLUMN last_discord_message_id BIGINT UNSIGNED NOT NULL DEFAULT 0");
   ensure_column_exists(
+      "synced_threads", "head_sha",
+      "ALTER TABLE synced_threads ADD COLUMN head_sha VARCHAR(64) NOT NULL DEFAULT ''");
+  ensure_column_exists(
       "synced_messages", "author_discord_id",
       "ALTER TABLE synced_messages ADD COLUMN author_discord_id BIGINT UNSIGNED NOT NULL DEFAULT 0");
   ensure_column_exists(
@@ -929,14 +934,15 @@ void MySqlSyncDatabase::insert(const SyncedThread& thread) {
   MySqlStmt st(impl_->conn, R"sql(
     INSERT INTO synced_threads
       (thread_id, guild_id, forum_channel_id, repo_full_name, number, entity_type, state, title,
-       applied_tags_json, creator_discord_id, last_discord_message_id)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       applied_tags_json, creator_discord_id, last_discord_message_id, head_sha)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON DUPLICATE KEY UPDATE
       state = ?,
       title = ?,
       applied_tags_json = ?,
       creator_discord_id = CASE WHEN creator_discord_id = 0 THEN ? ELSE creator_discord_id END,
-      last_discord_message_id = GREATEST(last_discord_message_id, ?)
+      last_discord_message_id = GREATEST(last_discord_message_id, ?),
+      head_sha = CASE WHEN ? != '' THEN ? ELSE head_sha END
   )sql");
   st.bind_uint64(1, thread.thread_id);
   st.bind_uint64(2, thread.guild_id);
@@ -949,11 +955,14 @@ void MySqlSyncDatabase::insert(const SyncedThread& thread) {
   st.bind_text(9, thread.applied_tags_json);
   st.bind_uint64(10, thread.creator_discord_id);
   st.bind_uint64(11, thread.last_discord_message_id);
-  st.bind_text(12, issue_state_to_string(thread.state));
-  st.bind_text(13, thread.title);
-  st.bind_text(14, thread.applied_tags_json);
-  st.bind_uint64(15, thread.creator_discord_id);
-  st.bind_uint64(16, thread.last_discord_message_id);
+  st.bind_text(12, thread.head_sha);
+  st.bind_text(13, issue_state_to_string(thread.state));
+  st.bind_text(14, thread.title);
+  st.bind_text(15, thread.applied_tags_json);
+  st.bind_uint64(16, thread.creator_discord_id);
+  st.bind_uint64(17, thread.last_discord_message_id);
+  st.bind_text(18, thread.head_sha);
+  st.bind_text(19, thread.head_sha);
   st.step_done();
 }
 
@@ -1047,14 +1056,17 @@ void MySqlSyncDatabase::update(const SyncedThread& thread) {
     SET state = ?,
         title = ?,
         applied_tags_json = ?,
-        last_discord_message_id = GREATEST(last_discord_message_id, ?)
+        last_discord_message_id = GREATEST(last_discord_message_id, ?),
+        head_sha = CASE WHEN ? != '' THEN ? ELSE head_sha END
     WHERE thread_id = ?
   )sql");
   st.bind_text(1, issue_state_to_string(thread.state));
   st.bind_text(2, thread.title);
   st.bind_text(3, thread.applied_tags_json);
   st.bind_uint64(4, thread.last_discord_message_id);
-  st.bind_uint64(5, thread.thread_id);
+  st.bind_text(5, thread.head_sha);
+  st.bind_text(6, thread.head_sha);
+  st.bind_uint64(7, thread.thread_id);
   st.step_done();
 }
 
@@ -1283,7 +1295,7 @@ std::optional<SyncedThread> MySqlSyncDatabase::find_thread_by_id(uint64_t thread
   ensure_connected();
   MySqlStmt st(impl_->conn, R"sql(
     SELECT thread_id, guild_id, forum_channel_id, repo_full_name, number, entity_type, state,
-           title, applied_tags_json, creator_discord_id, last_discord_message_id
+           title, applied_tags_json, creator_discord_id, last_discord_message_id, head_sha
     FROM synced_threads
     WHERE thread_id = ?
   )sql");
@@ -1302,7 +1314,7 @@ std::optional<SyncedThread> MySqlSyncDatabase::find_thread_by_issue(
   ensure_connected();
   MySqlStmt st(impl_->conn, R"sql(
     SELECT thread_id, guild_id, forum_channel_id, repo_full_name, number, entity_type, state,
-           title, applied_tags_json, creator_discord_id, last_discord_message_id
+           title, applied_tags_json, creator_discord_id, last_discord_message_id, head_sha
     FROM synced_threads
     WHERE repo_full_name = ? AND number = ? AND forum_channel_id = ?
   )sql");
@@ -1322,7 +1334,7 @@ std::vector<SyncedThread> MySqlSyncDatabase::find_threads_by_issue(
   ensure_connected();
   MySqlStmt st(impl_->conn, R"sql(
     SELECT thread_id, guild_id, forum_channel_id, repo_full_name, number, entity_type, state,
-           title, applied_tags_json, creator_discord_id, last_discord_message_id
+           title, applied_tags_json, creator_discord_id, last_discord_message_id, head_sha
     FROM synced_threads
     WHERE repo_full_name = ? AND number = ?
   )sql");
@@ -1341,7 +1353,7 @@ std::vector<SyncedThread> MySqlSyncDatabase::find_threads_by_guild(uint64_t guil
   ensure_connected();
   MySqlStmt st(impl_->conn, R"sql(
     SELECT thread_id, guild_id, forum_channel_id, repo_full_name, number, entity_type, state,
-           title, applied_tags_json, creator_discord_id, last_discord_message_id
+           title, applied_tags_json, creator_discord_id, last_discord_message_id, head_sha
     FROM synced_threads
     WHERE guild_id = ?
     ORDER BY number DESC
@@ -1361,7 +1373,7 @@ std::vector<SyncedThread> MySqlSyncDatabase::find_open_threads(size_t limit) {
   ensure_connected();
   MySqlStmt st(impl_->conn, R"sql(
     SELECT thread_id, guild_id, forum_channel_id, repo_full_name, number, entity_type, state,
-           title, applied_tags_json, creator_discord_id, last_discord_message_id
+           title, applied_tags_json, creator_discord_id, last_discord_message_id, head_sha
     FROM synced_threads
     WHERE state = 'open'
     ORDER BY thread_id DESC

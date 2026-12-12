@@ -289,6 +289,9 @@ void WebhookServer::register_routes() {
         ev.html_url = html_url;
         ev.labels = extract_labels(item);
         ev.installation_id = installation_id;
+        if (is_pr_event && item.contains("head") && item["head"].is_object()) {
+          ev.head_sha = safe_string(item["head"], "sha");
+        }
         event_handler_(std::move(ev));
       } else if (action == "edited") {
         IssueEditedEvent ev;
@@ -345,6 +348,32 @@ void WebhookServer::register_routes() {
         ev.number = number;
         ev.entity_type = entity_type;
         ev.actor = actor;
+        event_handler_(std::move(ev));
+      } else if (is_pr_event && action == "synchronize" &&
+                 safe_string(item, "state", "open") == "open") {
+        PullRequestSynchronizedEvent ev;
+        ev.repo_full_name = repo;
+        ev.number = number;
+        ev.before_sha = safe_string(payload, "before");
+        ev.after_sha = safe_string(payload, "after");
+        if (item.contains("head") && item["head"].is_object()) {
+          const auto& head = item["head"];
+          if (ev.after_sha.empty()) {
+            ev.after_sha = safe_string(head, "sha");
+          }
+          ev.head_label = safe_string(head, "label");
+          if (ev.head_label.empty()) {
+            ev.head_label = safe_string(head, "ref");
+          }
+          if (head.contains("repo") && head["repo"].is_object() &&
+              head["repo"].contains("owner") && head["repo"]["owner"].is_object()) {
+            ev.head_owner = safe_string(head["repo"]["owner"], "login");
+          } else if (head.contains("user") && head["user"].is_object()) {
+            ev.head_owner = safe_string(head["user"], "login");
+          }
+        }
+        ev.actor = actor;
+        ev.actor_url = actor_url;
         event_handler_(std::move(ev));
       }
     } else if (gh_event == "issue_comment") {
