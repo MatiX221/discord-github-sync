@@ -242,6 +242,11 @@ cmake --build build --target discord-github-sync -j
 # Production build (-O2, LTO)
 cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release -DENABLE_LTO=ON
 cmake --build build-release --target discord-github-sync -j
+
+# Unit tests (CTest)
+cmake -S . -B build-tests -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTS=ON
+cmake --build build-tests -j
+ctest --test-dir build-tests --output-on-failure
 ```
 
 ---
