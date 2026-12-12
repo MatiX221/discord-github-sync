@@ -1,0 +1,133 @@
+name: Publish Docker Image
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Git tag or ref to build (e.g. v1.0.0). Leave empty to build the latest v* tag.'
+        required: false
+        type: string
+        default: ''
+      tag_latest:
+        description: 'Also update the :latest tag'
+        required: false
+        type: choice
+        default: 'auto'
+        options:
+          - 'auto'
+          - 'true'
+          - 'false'
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve target ref and Docker tags
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG_RAW: ${{ inputs.tag }}
+          LATEST_MODE: ${{ inputs.tag_latest || 'auto' }}
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          LATEST_V_TAG="$(git tag -l 'v*' --sort=-v:refname | head -n 1 || true)"
+
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            TARGET_REF="${GITHUB_REF_NAME}"
+          else
+            INPUT_TAG="$(printf '%s' "${INPUT_TAG_RAW}" | xargs)"
+            if [[ -n "${INPUT_TAG}" ]]; then
+              TARGET_REF="${INPUT_TAG}"
+            elif [[ -n "${LATEST_V_TAG}" ]]; then
+              TARGET_REF="${LATEST_V_TAG}"
+            else
+              TARGET_REF="${GITHUB_REF_NAME}"
+            fi
+          fi
+
+          if git rev-parse --verify "refs/tags/${TARGET_REF}" >/dev/null 2>&1; then
+            RESOLVED_SHA="$(git rev-parse "refs/tags/${TARGET_REF}^{commit}")"
+            IS_TAG=true
+          elif git rev-parse --verify "origin/${TARGET_REF}" >/dev/null 2>&1; then
+            RESOLVED_SHA="$(git rev-parse "origin/${TARGET_REF}^{commit}")"
+            IS_TAG=false
+          elif git rev-parse --verify "${TARGET_REF}^{commit}" >/dev/null 2>&1; then
+            RESOLVED_SHA="$(git rev-parse "${TARGET_REF}^{commit}")"
+            IS_TAG=false
+          else
+            echo "Error: Could not resolve Git tag or ref '${TARGET_REF}'." >&2
+            exit 1
+          fi
+
+          git checkout --detach "${RESOLVED_SHA}"
+
+          DOCKER_TAG="${TARGET_REF//\//-}"
+          TAGS="${IMAGE}:${DOCKER_TAG}"
+
+          PUSH_LATEST=false
+          if [[ "${LATEST_MODE}" == "true" ]]; then
+            PUSH_LATEST=true
+          elif [[ "${LATEST_MODE}" == "auto" ]]; then
+            if [[ "${IS_TAG}" == "true" && "${TARGET_REF}" != *-* ]]; then
+              if [[ -z "${LATEST_V_TAG}" || "${TARGET_REF}" == "${LATEST_V_TAG}" ]]; then
+                PUSH_LATEST=true
+              fi
+            elif [[ -z "${LATEST_V_TAG}" ]]; then
+              PUSH_LATEST=true
+            fi
+          fi
+
+          if [[ "${PUSH_LATEST}" == "true" && "${DOCKER_TAG}" != "latest" ]]; then
+            TAGS="${TAGS},${IMAGE}:latest"
+          fi
+
+          {
+            echo "image=${IMAGE}"
+            echo "target_ref=${TARGET_REF}"
+            echo "commit_sha=${RESOLVED_SHA}"
+            echo "tags=${TAGS}"
+            echo "version=${DOCKER_TAG#v}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "Resolved ref: ${TARGET_REF} (${RESOLVED_SHA})"
+          echo "Docker tags:  ${TAGS}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          labels: |
+            org.opencontainers.image.title=Discord GitHub Sync
+            org.opencontainers.image.description=Bidirectional C++20 sync between GitHub Issues/PRs and Discord Forum channels
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ steps.meta.outputs.commit_sha }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+            org.opencontainers.image.licenses=GPL-3.0

@@ -9,6 +9,7 @@ A native C++20 daemon built with [D++](https://github.com/brainboxdotcc/DPP) tha
 | **Author** | [MatiX221](https://github.com/MatiX221) |
 | **Deployment** | Multi-stage [Dockerfile](./Dockerfile) + [compose.yaml](./compose.yaml) |
 | **Storage** | Persistent SQLite (WAL mode), PostgreSQL, MySQL / MariaDB, or MongoDB via `ISyncDatabase` |
+| **Container Image** | [GitHub Packages (`ghcr.io`)](https://github.com/MatiX221/discord-github-sync/pkgs/container/discord-github-sync) (`ghcr.io/matix221/discord-github-sync:latest`) |
 | **Hosted App** | [Install GitHub App](https://github.com/apps/matix-discord-sync) · [Invite Discord Bot](https://discord.com/oauth2/authorize?client_id=1580344731412602962&permissions=326954478608&integration_type=0&scope=bot+applications.commands) |
 
 > **First setup:** Discord Forum channels require **Message Content Intent** for live message syncing, and `/bind` requires either a **GitHub App** configuration or a **Personal Access Token (`GITHUB_PAT`)**.
@@ -31,8 +32,10 @@ A native C++20 daemon built with [D++](https://github.com/brainboxdotcc/DPP) tha
   - [Installation & Deployment](#installation--deployment)
     - [Using Docker Compose (Recommended)](#using-docker-compose-recommended)
     - [Using Standalone Docker](#using-standalone-docker)
+    - [Building from Source](#building-from-source)
+      - [Building with Docker](#building-with-docker)
+      - [Building Locally (CMake)](#building-locally-cmake)
     - [Reverse Proxy Configuration](#reverse-proxy-configuration)
-    - [Building Locally (CMake)](#building-locally-cmake)
   - [Troubleshooting](#troubleshooting)
   - [Architecture Overview](#architecture-overview)
   - [License](#license)
@@ -182,32 +185,81 @@ When a Discord server has only **one** bound repository, `repo` options are auto
 
 ### Using Docker Compose (Recommended)
 
-1. Prepare configuration and data directory (the container runs as unprivileged user `syncbot`, UID/GID `10001`):
+Uses the prebuilt image from [GitHub Packages](https://github.com/MatiX221/discord-github-sync/pkgs/container/discord-github-sync) (`ghcr.io/matix221/discord-github-sync:latest`).
+
+1. Prepare configuration and a persistent data directory (the container runs as unprivileged user `syncbot`, UID/GID `10001`):
 
    ```bash
-   cp .env.example .env
    mkdir -p data
+   # Download .env.example (or create .env using the variables table above)
    # If using GitHub App mode, place your private key in ./data/github-app.pem
    # Ensure UID 10001 can read/write ./data on Linux hosts:
    chown -R 10001:10001 data
    ```
 
-2. Edit `.env` with your tokens, secret, and auth settings, then build and start with [compose.yaml](./compose.yaml):
+2. Create a `compose.yaml` file in the same directory:
 
-   ```bash
-   docker compose up -d --build
+   ```yaml
+   services:
+     discord-github-sync:
+       image: ghcr.io/matix221/discord-github-sync:latest
+       container_name: discord-github-sync
+       restart: unless-stopped
+       env_file:
+         - path: .env
+           required: false
+       ports:
+         - "${PORT:-8080}:${PORT:-8080}"
+       volumes:
+         - ./data:/data
    ```
 
-3. View logs or stop cleanly (traps `SIGTERM` to flush active requests and checkpoint SQLite WAL):
+3. Pull and start the container:
+
+   ```bash
+   docker compose up -d
+   ```
+
+4. View logs, update to a newer image, or stop cleanly (traps `SIGTERM` to flush active requests and checkpoint SQLite WAL):
 
    ```bash
    docker compose logs -f
+   docker compose pull && docker compose up -d
    docker compose down
    ```
 
 > **Note:** Mount the entire `/data` directory rather than mounting `sync.db` as a single file, so SQLite WAL sidecar files (`sync.db-wal`, `sync.db-shm`) persist safely.
 
 ### Using Standalone Docker
+
+```bash
+docker pull ghcr.io/matix221/discord-github-sync:latest
+
+docker run -d \
+  --name discord-github-sync \
+  --restart unless-stopped \
+  --env-file .env \
+  -p 8080:8080 \
+  -v "$(pwd)/data:/data" \
+  ghcr.io/matix221/discord-github-sync:latest
+```
+
+---
+
+### Building from Source
+
+#### Building with Docker
+
+Clone the repository, prepare `.env` and `./data` (writable by UID/GID `10001`), then build and run locally with either [compose.yaml](./compose.yaml) or standalone `docker build`:
+
+```bash
+# Using Docker Compose
+cp .env.example .env
+mkdir -p data && chown -R 10001:10001 data
+docker compose up -d --build
+```
+
+Or with standalone Docker:
 
 ```bash
 docker build -t discord-github-sync:latest .
@@ -219,6 +271,25 @@ docker run -d \
   -p 8080:8080 \
   -v "$(pwd)/data:/data" \
   discord-github-sync:latest
+```
+
+#### Building Locally (CMake)
+
+Dependencies required on Linux/MSYS2/Windows: C++20 compiler (`g++` / `clang++` / `MSVC`), CMake `>= 3.22`, OpenSSL, PostgreSQL client (`libpq`), MongoDB C driver (`libmongoc` / `libbson`), SQLite3, and MariaDB/MySQL C client (`SQLite3`, `D++`, `cpp-httplib`, and `mariadb-connector-c` are automatically fetched via `FetchContent` if not installed locally).
+
+```bash
+# Development build (-O0, debug symbols)
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+cmake --build build --target discord-github-sync -j
+
+# Production build (-O2, LTO)
+cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release -DENABLE_LTO=ON
+cmake --build build-release --target discord-github-sync -j
+
+# Unit tests (CTest)
+cmake -S . -B build-tests -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTS=ON
+cmake --build build-tests -j
+ctest --test-dir build-tests --output-on-failure
 ```
 
 ### Reverse Proxy Configuration
@@ -254,25 +325,6 @@ Endpoints exposed by the HTTP server:
 - `POST /webhook` — GitHub webhook receiver (`X-Hub-Signature-256` validated)
 - `GET /oauth/callback` — GitHub App `/bind` ownership verification & `/link` callback
 - `GET /health` and `GET /healthz` — Returns `200 {"status":"ok"}`
-
-### Building Locally (CMake)
-
-Dependencies required on Linux/MSYS2/Windows: C++20 compiler (`g++` / `clang++` / `MSVC`), CMake `>= 3.22`, OpenSSL, PostgreSQL client (`libpq`), MongoDB C driver (`libmongoc` / `libbson`), SQLite3, and MariaDB/MySQL C client (`SQLite3`, `D++`, `cpp-httplib`, and `mariadb-connector-c` are automatically fetched via `FetchContent` if not installed locally).
-
-```bash
-# Development build (-O0, debug symbols)
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
-cmake --build build --target discord-github-sync -j
-
-# Production build (-O2, LTO)
-cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release -DENABLE_LTO=ON
-cmake --build build-release --target discord-github-sync -j
-
-# Unit tests (CTest)
-cmake -S . -B build-tests -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTS=ON
-cmake --build build-tests -j
-ctest --test-dir build-tests --output-on-failure
-```
 
 ---
 
