@@ -76,12 +76,25 @@ std::string sanitize_webhook_username(std::string_view login) {
   return name;
 }
 
+bool is_archived_thread_error(uint16_t status, std::string_view msg, std::string_view body) {
+  if (status != 400) {
+    return false;
+  }
+  return msg.find("50083") != std::string_view::npos ||
+         msg.find("Thread is archived") != std::string_view::npos ||
+         body.find("50083") != std::string_view::npos ||
+         body.find("Thread is archived") != std::string_view::npos;
+}
+
 template <typename ResultT>
 void apply_http_error_metadata(ResultT& out, const dpp::confirmation_callback_t& cc) {
   const auto status = cc.http_info.status;
   out.error_message = cc.get_error().human_readable;
   if (out.error_message.empty()) {
     out.error_message = "Discord API HTTP " + std::to_string(status);
+  }
+  if constexpr (requires { out.thread_archived; }) {
+    out.thread_archived = is_archived_thread_error(status, out.error_message, cc.http_info.body);
   }
   if (status == 429 || status >= 500 || status == 0) {
     out.retryable = true;
@@ -284,6 +297,49 @@ DiscordSimpleResult DiscordAdapter::edit_thread(
     std::optional<bool> archived,
     std::optional<bool> locked,
     const std::optional<std::vector<uint64_t>>& applied_tags) {
+  auto patch_once = [&](const json& patch_payload) -> DiscordSimpleResult {
+    auto promise = std::make_shared<std::promise<DiscordSimpleResult>>();
+    auto future = promise->get_future();
+
+    cluster_.post_rest(
+        API_PATH "/channels",
+        std::to_string(thread_id),
+        "",
+        dpp::m_patch,
+        patch_payload.dump(),
+        [promise](json&, const dpp::http_request_completion_t& http) {
+          DiscordSimpleResult res;
+          if (http.status >= 200 && http.status < 300) {
+            res.ok = true;
+          } else {
+            res.error_message = "Discord PATCH thread HTTP " + std::to_string(http.status);
+            if (!http.body.empty()) {
+              res.error_message += ": " + http.body;
+            }
+            res.thread_archived =
+                is_archived_thread_error(http.status, res.error_message, http.body);
+            if (http.status == 429 || http.status >= 500 || http.status == 0) {
+              res.retryable = true;
+              if (http.ratelimit_retry_after > 0) {
+                res.retry_after_seconds = static_cast<int64_t>(http.ratelimit_retry_after);
+              }
+            }
+          }
+          try {
+            promise->set_value(std::move(res));
+          } catch (const std::future_error&) {
+          }
+        });
+
+    if (future.wait_for(kDiscordRestTimeout) != std::future_status::ready) {
+      DiscordSimpleResult timeout_res;
+      timeout_res.retryable = true;
+      timeout_res.error_message = "Discord edit_thread timed out";
+      return timeout_res;
+    }
+    return future.get();
+  };
+
   json payload = json::object();
   if (name.has_value()) {
     payload["name"] = *name;
@@ -302,44 +358,31 @@ DiscordSimpleResult DiscordAdapter::edit_thread(
     payload["applied_tags"] = std::move(tags);
   }
 
-  auto promise = std::make_shared<std::promise<DiscordSimpleResult>>();
-  auto future = promise->get_future();
-
-  cluster_.post_rest(
-      API_PATH "/channels",
-      std::to_string(thread_id),
-      "",
-      dpp::m_patch,
-      payload.dump(),
-      [promise](json&, const dpp::http_request_completion_t& http) {
-        DiscordSimpleResult res;
-        if (http.status >= 200 && http.status < 300) {
-          res.ok = true;
-        } else {
-          res.error_message = "Discord PATCH thread HTTP " + std::to_string(http.status);
-          if (!http.body.empty()) {
-            res.error_message += ": " + http.body;
-          }
-          if (http.status == 429 || http.status >= 500 || http.status == 0) {
-            res.retryable = true;
-            if (http.ratelimit_retry_after > 0) {
-              res.retry_after_seconds = static_cast<int64_t>(http.ratelimit_retry_after);
-            }
-          }
-        }
-        try {
-          promise->set_value(std::move(res));
-        } catch (const std::future_error&) {
-        }
-      });
-
-  if (future.wait_for(kDiscordRestTimeout) != std::future_status::ready) {
-    DiscordSimpleResult timeout_res;
-    timeout_res.retryable = true;
-    timeout_res.error_message = "Discord edit_thread timed out";
-    return timeout_res;
+  // Discord rejects modifying locked/tags/name while a thread is archived (error 50083).
+  // When reopening (archived=false) alongside other fields, unarchive first, then apply the rest.
+  if (archived.has_value() && !*archived && payload.size() > 1) {
+    DiscordSimpleResult unarchive_res = patch_once(json{{"archived", false}});
+    if (!unarchive_res.ok) {
+      return unarchive_res;
+    }
+    json rest = payload;
+    rest.erase("archived");
+    return patch_once(rest);
   }
-  return future.get();
+
+  DiscordSimpleResult res = patch_once(payload);
+  if (!res.ok && res.thread_archived) {
+    DiscordSimpleResult unarchive_res = patch_once(json{{"archived", false}});
+    if (!unarchive_res.ok) {
+      return unarchive_res;
+    }
+    res = patch_once(payload);
+    if (res.ok && !archived.has_value()) {
+      // Preserve archived state when only metadata (name/tags/locked) was modified.
+      patch_once(json{{"archived", true}});
+    }
+  }
+  return res;
 }
 
 DiscordSimpleResult DiscordAdapter::delete_thread(uint64_t thread_id) {
@@ -584,6 +627,10 @@ DiscordMessageResult DiscordAdapter::execute_webhook_in_thread(const ForumWebhoo
         } else {
           res.webhook_missing = (http.status == 404 || http.status == 401);
           res.error_message = "Discord webhook execute HTTP " + std::to_string(http.status);
+          if (!http.body.empty()) {
+            res.error_message += ": " + http.body;
+          }
+          res.thread_archived = is_archived_thread_error(http.status, res.error_message, http.body);
           if (http.status == 429 || http.status >= 500 || http.status == 0) {
             res.retryable = true;
             if (http.ratelimit_retry_after > 0) {
@@ -638,6 +685,10 @@ DiscordSimpleResult DiscordAdapter::edit_webhook_message_in_thread(const ForumWe
         } else {
           res.webhook_missing = (http.status == 404 || http.status == 401);
           res.error_message = "Discord webhook edit HTTP " + std::to_string(http.status);
+          if (!http.body.empty()) {
+            res.error_message += ": " + http.body;
+          }
+          res.thread_archived = is_archived_thread_error(http.status, res.error_message, http.body);
           if (http.status == 429 || http.status >= 500 || http.status == 0) {
             res.retryable = true;
             if (http.ratelimit_retry_after > 0) {
@@ -682,6 +733,10 @@ DiscordSimpleResult DiscordAdapter::delete_webhook_message_in_thread(const Forum
           res.ok = true;
         } else {
           res.error_message = "Discord webhook delete HTTP " + std::to_string(http.status);
+          if (!http.body.empty()) {
+            res.error_message += ": " + http.body;
+          }
+          res.thread_archived = is_archived_thread_error(http.status, res.error_message, http.body);
           if (http.status == 429 || http.status >= 500 || http.status == 0) {
             res.retryable = true;
             if (http.ratelimit_retry_after > 0) {

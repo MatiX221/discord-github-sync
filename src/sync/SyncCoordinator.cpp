@@ -492,19 +492,56 @@ void SyncCoordinator::trigger_recovery() {
 }
 
 void SyncCoordinator::wire_discord_events() {
-  DiscordEventCallbacks cb;
-  cb.on_ready = [this](const dpp::ready_t& ev) { on_ready(ev); };
-  cb.on_slash_command = [this](const dpp::slashcommand_t& ev) { on_slash_command(ev); };
-  cb.on_autocomplete = [this](const dpp::autocomplete_t& ev) { on_autocomplete(ev); };
-  cb.on_thread_create = [this](const DiscordThreadEvent& ev) { on_discord_thread_create(ev); };
-  cb.on_thread_update = [this](const DiscordThreadEvent& ev) { on_discord_thread_update(ev); };
-  cb.on_thread_delete = [this](const DiscordThreadDeleteEvent& ev) {
-    on_discord_thread_delete(ev);
+  auto run_guarded = [](const char* name, auto&& fn) {
+    try {
+      fn();
+    } catch (const std::exception& ex) {
+      std::cerr << "[discord] Unhandled exception in " << name << ": " << ex.what() << std::endl;
+    } catch (...) {
+      std::cerr << "[discord] Unknown unhandled exception in " << name << std::endl;
+    }
   };
-  cb.on_message_create = [this](const DiscordMessageEvent& ev) { on_discord_message_create(ev); };
-  cb.on_message_update = [this](const DiscordMessageEvent& ev) { on_discord_message_update(ev); };
-  cb.on_message_delete = [this](const DiscordMessageDeleteEvent& ev) {
-    on_discord_message_delete(ev);
+
+  DiscordEventCallbacks cb;
+  cb.on_ready = [this, run_guarded](const dpp::ready_t& ev) {
+    run_guarded("on_ready", [&]() { on_ready(ev); });
+  };
+  cb.on_slash_command = [this](const dpp::slashcommand_t& ev) {
+    try {
+      on_slash_command(ev);
+    } catch (const std::exception& ex) {
+      std::cerr << "[discord] Unhandled exception in on_slash_command (cmd="
+                << ev.command.get_command_name() << "): " << ex.what() << std::endl;
+      try {
+        ev.reply(dpp::message("An internal error occurred while running this command; please try "
+                              "again.")
+                     .set_flags(dpp::m_ephemeral));
+      } catch (...) {
+      }
+    } catch (...) {
+      std::cerr << "[discord] Unknown unhandled exception in on_slash_command" << std::endl;
+    }
+  };
+  cb.on_autocomplete = [this, run_guarded](const dpp::autocomplete_t& ev) {
+    run_guarded("on_autocomplete", [&]() { on_autocomplete(ev); });
+  };
+  cb.on_thread_create = [this, run_guarded](const DiscordThreadEvent& ev) {
+    run_guarded("on_thread_create", [&]() { on_discord_thread_create(ev); });
+  };
+  cb.on_thread_update = [this, run_guarded](const DiscordThreadEvent& ev) {
+    run_guarded("on_thread_update", [&]() { on_discord_thread_update(ev); });
+  };
+  cb.on_thread_delete = [this, run_guarded](const DiscordThreadDeleteEvent& ev) {
+    run_guarded("on_thread_delete", [&]() { on_discord_thread_delete(ev); });
+  };
+  cb.on_message_create = [this, run_guarded](const DiscordMessageEvent& ev) {
+    run_guarded("on_message_create", [&]() { on_discord_message_create(ev); });
+  };
+  cb.on_message_update = [this, run_guarded](const DiscordMessageEvent& ev) {
+    run_guarded("on_message_update", [&]() { on_discord_message_update(ev); });
+  };
+  cb.on_message_delete = [this, run_guarded](const DiscordMessageDeleteEvent& ev) {
+    run_guarded("on_message_delete", [&]() { on_discord_message_delete(ev); });
   };
   discord_adapter_.attach_callbacks(std::move(cb));
 }
@@ -1897,6 +1934,9 @@ void SyncCoordinator::handle_close_or_reopen_command(const dpp::slashcommand_t& 
   outbox_worker_.enqueue(discord_to_github_key(thread_id), TargetPlatform::GitHub,
                          OutboxAction::SetIssueState, gh_payload.dump());
 
+  if (!closing) {
+    clear_unarchive_sync_suppression(thread_id);
+  }
   json dc_payload = {
       {"thread_id", thread_id},
       {"guild_id", thread_opt->guild_id},
@@ -2121,6 +2161,13 @@ bool SyncCoordinator::is_slash_guild_admin(const dpp::slashcommand_t& event) con
     return false;
   }
   const dpp::snowflake user_sf = event.command.get_issuing_user().id;
+  try {
+    const dpp::permission resolved = event.command.get_resolved_permission(user_sf);
+    if (resolved.can(dpp::p_administrator) || resolved.can(dpp::p_manage_guild)) {
+      return true;
+    }
+  } catch (...) {
+  }
   if (auto* g = dpp::find_guild(event.command.guild_id)) {
     if (g->owner_id == user_sf) {
       return true;
@@ -2131,13 +2178,6 @@ bool SyncCoordinator::is_slash_guild_admin(const dpp::slashcommand_t& event) con
         return true;
       }
     }
-  }
-  try {
-    const dpp::permission resolved = event.command.get_resolved_permission(user_sf);
-    if (resolved.can(dpp::p_administrator) || resolved.can(dpp::p_manage_guild)) {
-      return true;
-    }
-  } catch (...) {
   }
   return false;
 }
@@ -2943,7 +2983,11 @@ void SyncCoordinator::on_discord_thread_update(const DiscordThreadEvent& event) 
 
   bool dirty = false;
   std::optional<std::vector<uint64_t>> lifecycle_tags_to_apply;
-  const IssueState desired_state = event.archived ? IssueState::Closed : IssueState::Open;
+  IssueState desired_state = event.archived ? IssueState::Closed : IssueState::Open;
+  if (desired_state == IssueState::Open && thread_opt->state == IssueState::Closed &&
+      is_unarchive_sync_suppressed(event.thread_id)) {
+    desired_state = IssueState::Closed;
+  }
   if (desired_state != thread_opt->state) {
     thread_opt->state = desired_state;
     dirty = true;
@@ -3447,10 +3491,6 @@ void SyncCoordinator::post_github_state_notice(
       {"forum_channel_id", th.forum_channel_id},
       {"content", notice},
   };
-  outbox_worker_.enqueue(github_ordering_key(ev.repo_full_name, ev.number, th.forum_channel_id),
-                         TargetPlatform::Discord, OutboxAction::PostDiscordMessage,
-                         msg_payload.dump());
-
   json thread_payload = {
       {"thread_id", th.thread_id},
       {"guild_id", th.guild_id},
@@ -3460,9 +3500,21 @@ void SyncCoordinator::post_github_state_notice(
   if (updated_tags.has_value()) {
     thread_payload["applied_tags"] = *updated_tags;
   }
-  outbox_worker_.enqueue(github_ordering_key(ev.repo_full_name, ev.number, th.forum_channel_id),
-                         TargetPlatform::Discord, OutboxAction::UpdateDiscordThread,
-                         thread_payload.dump());
+
+  const std::string order_key =
+      github_ordering_key(ev.repo_full_name, ev.number, th.forum_channel_id);
+  if (closed) {
+    outbox_worker_.enqueue(order_key, TargetPlatform::Discord, OutboxAction::PostDiscordMessage,
+                           msg_payload.dump());
+    outbox_worker_.enqueue(order_key, TargetPlatform::Discord, OutboxAction::UpdateDiscordThread,
+                           thread_payload.dump());
+  } else {
+    clear_unarchive_sync_suppression(th.thread_id);
+    outbox_worker_.enqueue(order_key, TargetPlatform::Discord, OutboxAction::UpdateDiscordThread,
+                           thread_payload.dump());
+    outbox_worker_.enqueue(order_key, TargetPlatform::Discord, OutboxAction::PostDiscordMessage,
+                           msg_payload.dump());
+  }
 }
 
 void SyncCoordinator::handle_issue_state_changed(const IssueStateChangedEvent& ev) {
@@ -4348,26 +4400,28 @@ JobExecutionResult SyncCoordinator::run_post_discord_message(const OutboxJob& jo
   DiscordMessageResult res;
   std::optional<uint64_t> used_webhook_id;
 
-  if (!author.empty() && forum_id != 0) {
-    if (auto wh = discord_adapter_.get_or_create_forum_webhook(forum_id, db_)) {
-      res = discord_adapter_.execute_webhook_in_thread(*wh, thread_id, content, author, avatar_url,
-                                                       image_url);
-      if (res.webhook_missing) {
-        db_.delete_forum_webhook(forum_id);
-        if (auto recreated = discord_adapter_.get_or_create_forum_webhook(forum_id, db_)) {
-          res = discord_adapter_.execute_webhook_in_thread(*recreated, thread_id, content, author,
-                                                           avatar_url, image_url);
-          if (res.ok) {
-            used_webhook_id = recreated->webhook_id;
+  auto attempt_webhook_post = [&]() {
+    if (!author.empty() && forum_id != 0) {
+      if (auto wh = discord_adapter_.get_or_create_forum_webhook(forum_id, db_)) {
+        res = discord_adapter_.execute_webhook_in_thread(*wh, thread_id, content, author,
+                                                         avatar_url, image_url);
+        if (res.webhook_missing) {
+          db_.delete_forum_webhook(forum_id);
+          if (auto recreated = discord_adapter_.get_or_create_forum_webhook(forum_id, db_)) {
+            res = discord_adapter_.execute_webhook_in_thread(*recreated, thread_id, content, author,
+                                                             avatar_url, image_url);
+            if (res.ok) {
+              used_webhook_id = recreated->webhook_id;
+            }
           }
+        } else if (res.ok) {
+          used_webhook_id = wh->webhook_id;
         }
-      } else if (res.ok) {
-        used_webhook_id = wh->webhook_id;
       }
     }
-  }
+  };
 
-  if (!res.ok && !res.retryable) {
+  auto attempt_fallback_post = [&]() {
     std::string fallback_body = content;
     if (!image_url.empty()) {
       if (!fallback_body.empty()) fallback_body += "\n";
@@ -4376,6 +4430,41 @@ JobExecutionResult SyncCoordinator::run_post_discord_message(const OutboxJob& jo
     const std::string fallback_content =
         author.empty() ? fallback_body : ("**" + author + "** on GitHub:\n" + fallback_body);
     res = discord_adapter_.post_message(thread_id, fallback_content);
+  };
+
+  attempt_webhook_post();
+  if (!res.ok && res.thread_archived && thread_id != 0) {
+    const auto th_opt = db_.find_thread_by_id(thread_id);
+    const uint64_t guild_id = th_opt ? th_opt->guild_id : 0;
+    suppress_unarchive_sync(thread_id);
+    auto unarch = discord_adapter_.edit_thread(thread_id, guild_id, std::nullopt, false,
+                                               std::nullopt, std::nullopt);
+    if (unarch.ok) {
+      attempt_webhook_post();
+      if (!res.ok && !res.retryable) {
+        attempt_fallback_post();
+      }
+      if (th_opt && th_opt->state == IssueState::Closed) {
+        discord_adapter_.edit_thread(thread_id, guild_id, std::nullopt, true, std::nullopt,
+                                     std::nullopt);
+      }
+    }
+  } else if (!res.ok && !res.retryable) {
+    attempt_fallback_post();
+    if (!res.ok && res.thread_archived && thread_id != 0) {
+      const auto th_opt = db_.find_thread_by_id(thread_id);
+      const uint64_t guild_id = th_opt ? th_opt->guild_id : 0;
+      suppress_unarchive_sync(thread_id);
+      auto unarch = discord_adapter_.edit_thread(thread_id, guild_id, std::nullopt, false,
+                                                 std::nullopt, std::nullopt);
+      if (unarch.ok) {
+        attempt_fallback_post();
+        if (th_opt && th_opt->state == IssueState::Closed) {
+          discord_adapter_.edit_thread(thread_id, guild_id, std::nullopt, true, std::nullopt,
+                                       std::nullopt);
+        }
+      }
+    }
   }
 
   if (!res.ok) {
@@ -4410,16 +4499,33 @@ JobExecutionResult SyncCoordinator::run_edit_discord_message(const OutboxJob& jo
   const std::string body = p.value("body", "");
   const std::string image_url = p.value("image_url", "");
 
-  DiscordSimpleResult res;
-  if (p.contains("webhook_id") && forum_id != 0) {
-    if (auto wh = db_.find_forum_webhook(forum_id)) {
-      res = discord_adapter_.edit_webhook_message_in_thread(*wh, thread_id, message_id, body,
-                                                            image_url);
-    } else {
-      return JobExecutionResult::permanent_error("Forum webhook missing for webhook message edit");
+  auto attempt_edit = [&]() -> DiscordSimpleResult {
+    if (p.contains("webhook_id") && forum_id != 0) {
+      if (auto wh = db_.find_forum_webhook(forum_id)) {
+        return discord_adapter_.edit_webhook_message_in_thread(*wh, thread_id, message_id, body,
+                                                               image_url);
+      }
+      DiscordSimpleResult missing;
+      missing.error_message = "Forum webhook missing for webhook message edit";
+      return missing;
     }
-  } else {
-    res = discord_adapter_.edit_message(thread_id, message_id, body);
+    return discord_adapter_.edit_message(thread_id, message_id, body);
+  };
+
+  DiscordSimpleResult res = attempt_edit();
+  if (!res.ok && res.thread_archived && thread_id != 0) {
+    const auto th_opt = db_.find_thread_by_id(thread_id);
+    const uint64_t guild_id = th_opt ? th_opt->guild_id : 0;
+    suppress_unarchive_sync(thread_id);
+    auto unarch = discord_adapter_.edit_thread(thread_id, guild_id, std::nullopt, false,
+                                               std::nullopt, std::nullopt);
+    if (unarch.ok) {
+      res = attempt_edit();
+      if (th_opt && th_opt->state == IssueState::Closed) {
+        discord_adapter_.edit_thread(thread_id, guild_id, std::nullopt, true, std::nullopt,
+                                     std::nullopt);
+      }
+    }
   }
 
   if (!res.ok) {
@@ -4437,15 +4543,29 @@ JobExecutionResult SyncCoordinator::run_delete_discord_message(const OutboxJob& 
   const uint64_t forum_id = p.value<uint64_t>("forum_channel_id", 0);
   const uint64_t message_id = p.value<uint64_t>("discord_message_id", 0);
 
-  DiscordSimpleResult res;
-  if (p.contains("webhook_id") && forum_id != 0) {
-    if (auto wh = db_.find_forum_webhook(forum_id)) {
-      res = discord_adapter_.delete_webhook_message_in_thread(*wh, thread_id, message_id);
-    } else {
-      res = discord_adapter_.delete_message(thread_id, message_id);
+  auto attempt_delete = [&]() -> DiscordSimpleResult {
+    if (p.contains("webhook_id") && forum_id != 0) {
+      if (auto wh = db_.find_forum_webhook(forum_id)) {
+        return discord_adapter_.delete_webhook_message_in_thread(*wh, thread_id, message_id);
+      }
     }
-  } else {
-    res = discord_adapter_.delete_message(thread_id, message_id);
+    return discord_adapter_.delete_message(thread_id, message_id);
+  };
+
+  DiscordSimpleResult res = attempt_delete();
+  if (!res.ok && res.thread_archived && thread_id != 0) {
+    const auto th_opt = db_.find_thread_by_id(thread_id);
+    const uint64_t guild_id = th_opt ? th_opt->guild_id : 0;
+    suppress_unarchive_sync(thread_id);
+    auto unarch = discord_adapter_.edit_thread(thread_id, guild_id, std::nullopt, false,
+                                               std::nullopt, std::nullopt);
+    if (unarch.ok) {
+      res = attempt_delete();
+      if (th_opt && th_opt->state == IssueState::Closed) {
+        discord_adapter_.edit_thread(thread_id, guild_id, std::nullopt, true, std::nullopt,
+                                     std::nullopt);
+      }
+    }
   }
 
   if (!res.ok) {
@@ -4480,6 +4600,15 @@ JobExecutionResult SyncCoordinator::run_update_discord_thread(const OutboxJob& j
   if (p.contains("locked") && p["locked"].is_boolean()) locked = p["locked"].get<bool>();
   if (p.contains("applied_tags") && p["applied_tags"].is_array()) {
     tags = p["applied_tags"].get<std::vector<uint64_t>>();
+  }
+
+  if (thread_id != 0 && (!archived.has_value() || *archived)) {
+    if (auto th_opt = db_.find_thread_by_id(thread_id);
+        th_opt.has_value() && th_opt->state == IssueState::Closed) {
+      suppress_unarchive_sync(thread_id);
+    }
+  } else if (thread_id != 0 && archived.has_value() && !*archived) {
+    clear_unarchive_sync_suppression(thread_id);
   }
 
   auto res = discord_adapter_.edit_thread(thread_id, guild_id, name, archived, locked, tags);
@@ -5234,6 +5363,43 @@ void SyncCoordinator::recover_discord_deltas() {
       }
     }
   }
+}
+
+void SyncCoordinator::suppress_unarchive_sync(uint64_t thread_id, int seconds) {
+  if (thread_id == 0) {
+    return;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  const auto deadline = now + std::chrono::seconds(seconds);
+  std::lock_guard<std::mutex> lock(pending_mtx_);
+  for (auto it = suppress_unarchive_sync_until_.begin();
+       it != suppress_unarchive_sync_until_.end();) {
+    if (it->second <= now) {
+      it = suppress_unarchive_sync_until_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  suppress_unarchive_sync_until_[thread_id] = deadline;
+}
+
+bool SyncCoordinator::is_unarchive_sync_suppressed(uint64_t thread_id) {
+  const auto now = std::chrono::steady_clock::now();
+  std::lock_guard<std::mutex> lock(pending_mtx_);
+  auto it = suppress_unarchive_sync_until_.find(thread_id);
+  if (it == suppress_unarchive_sync_until_.end()) {
+    return false;
+  }
+  if (it->second <= now) {
+    suppress_unarchive_sync_until_.erase(it);
+    return false;
+  }
+  return true;
+}
+
+void SyncCoordinator::clear_unarchive_sync_suppression(uint64_t thread_id) {
+  std::lock_guard<std::mutex> lock(pending_mtx_);
+  suppress_unarchive_sync_until_.erase(thread_id);
 }
 
 }  // namespace syncbot

@@ -4,6 +4,7 @@
 #include <dpp/dpp.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
@@ -201,6 +202,10 @@ private:
   void recover_discord_deltas();
   void recover_missed_thread_messages(const SyncedThread& th, uint64_t after_message_id);
 
+  void suppress_unarchive_sync(uint64_t thread_id, int seconds = 10);
+  bool is_unarchive_sync_suppressed(uint64_t thread_id);
+  void clear_unarchive_sync_suppression(uint64_t thread_id);
+
   const AppConfig& config_;
   ISyncDatabase& db_;
   HybridAuthProvider& auth_provider_;
@@ -215,6 +220,8 @@ private:
   std::unordered_map<std::string, int> inflight_repo_comments_;
   std::unordered_map<uint64_t, PendingThreadCreate> pending_thread_creates_;
   std::unordered_set<uint64_t> creating_threads_;
+  std::unordered_map<uint64_t, std::chrono::steady_clock::time_point>
+      suppress_unarchive_sync_until_;
 
   std::mutex recovery_mtx_;
   std::condition_variable recovery_cv_;

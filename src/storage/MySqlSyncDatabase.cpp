@@ -611,6 +611,8 @@ void MySqlSyncDatabase::connect_locked() {
 
   mysql_options(conn, MYSQL_SET_CHARSET_NAME, "utf8mb4");
   mysql_options(conn, MYSQL_OPT_CONNECT_TIMEOUT, &config_.connect_timeout_sec);
+  mysql_options(conn, MYSQL_OPT_READ_TIMEOUT, &config_.connect_timeout_sec);
+  mysql_options(conn, MYSQL_OPT_WRITE_TIMEOUT, &config_.connect_timeout_sec);
 
   if (!config_.ssl_ca.empty()) {
     mysql_options(conn, MYSQL_OPT_SSL_CA, config_.ssl_ca.c_str());

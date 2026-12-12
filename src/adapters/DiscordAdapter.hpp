@@ -74,6 +74,7 @@ struct DiscordMessageResult {
   bool ok = false;
   bool retryable = false;
   bool webhook_missing = false;
+  bool thread_archived = false;
   std::optional<int64_t> retry_after_seconds;
   uint64_t message_id = 0;
   std::string error_message;
@@ -83,6 +84,7 @@ struct DiscordSimpleResult {
   bool ok = false;
   bool retryable = false;
   bool webhook_missing = false;
+  bool thread_archived = false;
   std::optional<int64_t> retry_after_seconds;
   std::string error_message;
 };
