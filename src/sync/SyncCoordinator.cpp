@@ -3252,6 +3252,9 @@ JobExecutionResult SyncCoordinator::run_create_issue(const OutboxJob& job) {
     return map_github_failure(res.http, auth_provider_, inst_id);
   }
 
+  const std::string formatted_title =
+      format_thread_title(guild_id, repo, EntityType::Issue, res.issue_number, title);
+
   SyncedThread th;
   th.thread_id = thread_id;
   th.guild_id = guild_id;
@@ -3260,7 +3263,7 @@ JobExecutionResult SyncCoordinator::run_create_issue(const OutboxJob& job) {
   th.number = res.issue_number;
   th.entity_type = EntityType::Issue;
   th.state = IssueState::Open;
-  th.title = title;
+  th.title = formatted_title;
   th.applied_tags_json = p.value("applied_tags_json", "[]");
   th.creator_discord_id = p.value<uint64_t>("creator_discord_id", 0);
   th.last_discord_message_id = (starter_id != 0) ? starter_id : thread_id;
@@ -3280,6 +3283,16 @@ JobExecutionResult SyncCoordinator::run_create_issue(const OutboxJob& job) {
   {
     std::lock_guard<std::mutex> lock(pending_mtx_);
     creating_threads_.erase(thread_id);
+  }
+
+  if (formatted_title != title) {
+    json rename_payload = {
+        {"thread_id", thread_id},
+        {"guild_id", guild_id},
+        {"name", formatted_title},
+    };
+    outbox_worker_.enqueue(discord_to_discord_key(thread_id), TargetPlatform::Discord,
+                           OutboxAction::UpdateDiscordThread, rename_payload.dump());
   }
   return JobExecutionResult::ok();
 }
