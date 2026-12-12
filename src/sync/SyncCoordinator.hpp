@@ -29,6 +29,15 @@ namespace syncbot {
 
 class SyncCoordinator {
 public:
+  struct ManualPostRepoMatch {
+    enum class Status { Matched, MissingPrefix, AmbiguousPrefix };
+    Status status = Status::MissingPrefix;
+    std::string repo_full_name;
+    std::string clean_title;
+    std::string matched_token;
+    std::vector<std::string> matching_repos;
+  };
+
   SyncCoordinator(const AppConfig& config,
                   ISyncDatabase& db,
                   HybridAuthProvider& auth_provider,
@@ -37,6 +46,19 @@ public:
                   TagSyncMapper& tag_mapper,
                   OutboxWorker& outbox_worker);
   ~SyncCoordinator();
+
+  static std::string format_thread_title_parts(const std::string& repo_full_name,
+                                               EntityType type,
+                                               int number,
+                                               const std::string& raw_title,
+                                               bool shared_forum,
+                                               bool multi_repo_forum);
+  static std::string strip_thread_title_prefixes(const std::string& thread_title,
+                                                 int number,
+                                                 const std::string& repo_full_name = {});
+  static ManualPostRepoMatch resolve_manual_post_repo_target(
+      const std::string& raw_title,
+      const std::vector<std::string>& candidate_repos);
 
   void wire_discord_events();
   void start_recovery();

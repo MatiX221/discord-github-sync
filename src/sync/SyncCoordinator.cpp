@@ -148,14 +148,26 @@ std::optional<int64_t> get_opt_int64(const dpp::slashcommand_t& event, const std
   return std::nullopt;
 }
 
-std::string strip_issue_prefix(const std::string& thread_title, int number) {
-  const std::string p1 = "[#" + std::to_string(number) + "] ";
-  const std::string p2 = "[Issue #" + std::to_string(number) + "] ";
-  const std::string p3 = "[PR #" + std::to_string(number) + "] ";
-  if (thread_title.rfind(p1, 0) == 0) return thread_title.substr(p1.size());
-  if (thread_title.rfind(p2, 0) == 0) return thread_title.substr(p2.size());
-  if (thread_title.rfind(p3, 0) == 0) return thread_title.substr(p3.size());
-  return thread_title;
+std::string utf8_truncate_with_ellipsis(std::string s, std::size_t max_bytes) {
+  if (s.size() <= max_bytes) {
+    return s;
+  }
+  if (max_bytes <= 3) {
+    return s.substr(0, max_bytes);
+  }
+  std::size_t cut = max_bytes - 3;
+  while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0) == 0x80) {
+    --cut;
+  }
+  s.resize(cut);
+  s += "...";
+  return s;
+}
+
+std::string strip_issue_prefix(const std::string& thread_title,
+                               int number,
+                               const std::string& repo_full_name = {}) {
+  return SyncCoordinator::strip_thread_title_prefixes(thread_title, number, repo_full_name);
 }
 
 std::string discord_to_github_key(uint64_t thread_id) {
@@ -630,10 +642,9 @@ void SyncCoordinator::on_autocomplete(const dpp::autocomplete_t& event) {
     for (const auto& th : db_.find_threads_by_guild(guild_id, 50)) {
       std::string label = (th.state == IssueState::Closed ? "[closed] #" : "#") +
                           std::to_string(th.number) + " " +
-                          strip_issue_prefix(th.title, th.number);
+                          strip_issue_prefix(th.title, th.number, th.repo_full_name);
       if (label.size() > 100) {
-        label.resize(97);
-        label += "...";
+        label = utf8_truncate_with_ellipsis(std::move(label), 100);
       }
       if (query.empty() || to_lower_ascii(label).find(query) != std::string::npos ||
           std::to_string(th.number).find(query) != std::string::npos) {
@@ -711,7 +722,7 @@ void SyncCoordinator::reconcile_forum_thread_titles(uint64_t forum_channel_id) {
     if (!is_thread_route_active(th)) {
       continue;
     }
-    const std::string raw_title = strip_issue_prefix(th.title, th.number);
+    const std::string raw_title = strip_issue_prefix(th.title, th.number, th.repo_full_name);
     const std::string expected_title =
         format_thread_title(th.guild_id, th.repo_full_name, th.entity_type, th.number, raw_title);
     if (expected_title == th.title) {
@@ -1999,22 +2010,28 @@ void SyncCoordinator::on_discord_thread_create(const DiscordThreadEvent& event) 
     return;
   }
 
-  bool issues_enabled = false;
-  bool prs_enabled = false;
-  std::string repo;
+  std::vector<std::string> issue_repos;
+  std::vector<std::string> pr_repos;
+  auto push_unique_repo = [](std::vector<std::string>& out, const std::string& repo) {
+    if (!repo.empty() && std::find(out.begin(), out.end(), repo) == out.end()) {
+      out.push_back(repo);
+    }
+  };
+
   for (const auto& r : routes) {
     if (!r.enabled) continue;
-    repo = r.repo_full_name;
-    if (r.entity_type == EntityType::Issue) issues_enabled = true;
-    if (r.entity_type == EntityType::PullRequest) prs_enabled = true;
+    if (r.entity_type == EntityType::Issue) {
+      push_unique_repo(issue_repos, r.repo_full_name);
+    } else if (r.entity_type == EntityType::PullRequest) {
+      push_unique_repo(pr_repos, r.repo_full_name);
+    }
   }
 
-  if (!issues_enabled && prs_enabled) {
+  auto enqueue_reject_and_archive = [&](const std::string& msg) {
     json notice = {
         {"thread_id", event.thread_id},
-        {"content",
-         "Pull Requests must be opened directly on GitHub (`" + repo +
-             "`). Archiving this thread."},
+        {"forum_channel_id", event.forum_channel_id},
+        {"content", msg},
     };
     outbox_worker_.enqueue(discord_to_discord_key(event.thread_id), TargetPlatform::Discord,
                            OutboxAction::PostDiscordMessage, notice.dump());
@@ -2026,16 +2043,72 @@ void SyncCoordinator::on_discord_thread_create(const DiscordThreadEvent& event) 
     };
     outbox_worker_.enqueue(discord_to_discord_key(event.thread_id), TargetPlatform::Discord,
                            OutboxAction::UpdateDiscordThread, archive.dump());
+  };
+
+  if (issue_repos.empty() && !pr_repos.empty()) {
+    std::ostringstream repos_list;
+    for (std::size_t i = 0; i < pr_repos.size(); ++i) {
+      if (i > 0) repos_list << ", ";
+      repos_list << "`" << pr_repos[i] << "`";
+    }
+    enqueue_reject_and_archive("Pull Requests must be opened directly on GitHub (" +
+                               repos_list.str() + "). Archiving this thread.");
     return;
   }
 
-  if (issues_enabled && !repo.empty()) {
-    std::lock_guard<std::mutex> lock(pending_mtx_);
-    pending_thread_creates_[event.thread_id] = PendingThreadCreate{
-        event.guild_id, event.forum_channel_id, event.owner_id, repo, event.name,
-        event.applied_tags};
-    creating_threads_.insert(event.thread_id);
+  if (issue_repos.empty()) {
+    return;
   }
+
+  std::string target_repo;
+  std::string issue_title = event.name;
+
+  if (issue_repos.size() == 1) {
+    target_repo = issue_repos.front();
+    const auto match = resolve_manual_post_repo_target(event.name, issue_repos);
+    if (match.status == ManualPostRepoMatch::Status::Matched && !match.clean_title.empty()) {
+      issue_title = match.clean_title;
+    }
+  } else {
+    const auto match = resolve_manual_post_repo_target(event.name, issue_repos);
+    if (match.status == ManualPostRepoMatch::Status::Matched) {
+      target_repo = match.repo_full_name;
+      issue_title = match.clean_title;
+      if (trim_ascii(issue_title).empty()) {
+        enqueue_reject_and_archive("Please provide an issue title after `[" + match.matched_token +
+                                   "]`, or use `/create`. Archiving this thread.");
+        return;
+      }
+    } else if (match.status == ManualPostRepoMatch::Status::AmbiguousPrefix) {
+      std::ostringstream msg;
+      msg << "Prefix `[" << match.matched_token << "]` matches multiple bound repositories (";
+      for (std::size_t i = 0; i < match.matching_repos.size(); ++i) {
+        if (i > 0) msg << ", ";
+        msg << "`" << match.matching_repos[i] << "`";
+      }
+      msg << "). Use full `[owner/repo]` at the start of the post title, or use `/create`. "
+             "Archiving this thread.";
+      enqueue_reject_and_archive(msg.str());
+      return;
+    } else {
+      std::ostringstream msg;
+      msg << "Multiple repositories are bound to this Forum channel (";
+      for (std::size_t i = 0; i < issue_repos.size(); ++i) {
+        if (i > 0) msg << ", ";
+        msg << "`" << issue_repos[i] << "`";
+      }
+      msg << "). Prefix your post title with `[repo]` or `[owner/repo]` (e.g. `["
+          << issue_repos.front() << "] Fix issue`), or use `/create`. Archiving this thread.";
+      enqueue_reject_and_archive(msg.str());
+      return;
+    }
+  }
+
+  std::lock_guard<std::mutex> lock(pending_mtx_);
+  pending_thread_creates_[event.thread_id] = PendingThreadCreate{
+      event.guild_id, event.forum_channel_id, event.owner_id, target_repo, issue_title,
+      event.applied_tags};
+  creating_threads_.insert(event.thread_id);
 }
 
 void SyncCoordinator::on_discord_thread_delete(const DiscordThreadDeleteEvent& event) {
@@ -2335,7 +2408,7 @@ void SyncCoordinator::on_discord_thread_update(const DiscordThreadEvent& event) 
         {"guild_id", thread_opt->guild_id},
         {"repo", thread_opt->repo_full_name},
         {"number", thread_opt->number},
-        {"title", strip_issue_prefix(event.name, thread_opt->number)},
+        {"title", strip_issue_prefix(event.name, thread_opt->number, thread_opt->repo_full_name)},
     };
     outbox_worker_.enqueue(discord_to_github_key(thread_opt->thread_id), TargetPlatform::GitHub,
                            OutboxAction::EditIssueOrStarter, payload.dump());
@@ -2417,12 +2490,132 @@ void SyncCoordinator::handle_sync_event(SyncEvent event) {
       event);
 }
 
+std::string SyncCoordinator::format_thread_title_parts(const std::string& repo_full_name,
+                                                       EntityType type,
+                                                       int number,
+                                                       const std::string& raw_title,
+                                                       bool shared_forum,
+                                                       bool multi_repo_forum) {
+  std::string prefix;
+  if (multi_repo_forum && !repo_full_name.empty()) {
+    prefix += "[" + repo_full_name + "] ";
+  }
+  if (shared_forum) {
+    prefix += (type == EntityType::PullRequest ? "[PR #" : "[Issue #") + std::to_string(number) +
+              "] ";
+  } else {
+    prefix += "[#" + std::to_string(number) + "] ";
+  }
+  return utf8_truncate_with_ellipsis(prefix + raw_title, 100);
+}
+
+std::string SyncCoordinator::strip_thread_title_prefixes(const std::string& thread_title,
+                                                         int number,
+                                                         const std::string& repo_full_name) {
+  std::string_view sv(thread_title);
+  const std::string num_str = std::to_string(number);
+  const std::string p1 = "[#" + num_str + "] ";
+  const std::string p2 = "[Issue #" + num_str + "] ";
+  const std::string p3 = "[PR #" + num_str + "] ";
+
+  auto has_issue_prefix = [&](std::string_view s) {
+    return s.rfind(p1, 0) == 0 || s.rfind(p2, 0) == 0 || s.rfind(p3, 0) == 0;
+  };
+
+  if (!repo_full_name.empty()) {
+    const std::string repo_prefix = "[" + repo_full_name + "] ";
+    if (sv.rfind(repo_prefix, 0) == 0) {
+      sv.remove_prefix(repo_prefix.size());
+    }
+  }
+  if (!sv.empty() && sv.front() == '[') {
+    const auto close_pos = sv.find("] ");
+    if (close_pos != std::string_view::npos) {
+      const std::string_view inner = sv.substr(1, close_pos - 1);
+      const std::string_view rest = sv.substr(close_pos + 2);
+      if (inner.find('[') == std::string_view::npos && inner.find('/') != std::string_view::npos &&
+          has_issue_prefix(rest)) {
+        sv = rest;
+      }
+    }
+  }
+
+  if (sv.rfind(p1, 0) == 0) {
+    sv.remove_prefix(p1.size());
+  } else if (sv.rfind(p2, 0) == 0) {
+    sv.remove_prefix(p2.size());
+  } else if (sv.rfind(p3, 0) == 0) {
+    sv.remove_prefix(p3.size());
+  }
+  return std::string(sv);
+}
+
+SyncCoordinator::ManualPostRepoMatch SyncCoordinator::resolve_manual_post_repo_target(
+    const std::string& raw_title,
+    const std::vector<std::string>& candidate_repos) {
+  ManualPostRepoMatch res;
+  const std::string trimmed = trim_ascii(raw_title);
+  if (trimmed.empty() || trimmed.front() != '[') {
+    res.clean_title = trimmed;
+    return res;
+  }
+
+  const auto close_pos = trimmed.find(']');
+  if (close_pos == std::string::npos || close_pos <= 1) {
+    res.clean_title = trimmed;
+    return res;
+  }
+
+  const std::string token = trim_ascii(trimmed.substr(1, close_pos - 1));
+  if (token.empty()) {
+    res.clean_title = trimmed;
+    return res;
+  }
+  const std::string token_lower = to_lower_ascii(token);
+  const std::string clean_rest = trim_ascii(trimmed.substr(close_pos + 1));
+
+  std::vector<std::string> full_matches;
+  std::vector<std::string> short_matches;
+  for (const auto& repo : candidate_repos) {
+    if (to_lower_ascii(repo) == token_lower) {
+      full_matches.push_back(repo);
+      continue;
+    }
+    const auto slash = repo.find('/');
+    const std::string short_name = (slash != std::string::npos) ? repo.substr(slash + 1) : repo;
+    if (to_lower_ascii(short_name) == token_lower) {
+      short_matches.push_back(repo);
+    }
+  }
+
+  const auto& chosen = !full_matches.empty() ? full_matches : short_matches;
+  if (chosen.size() == 1) {
+    res.status = ManualPostRepoMatch::Status::Matched;
+    res.repo_full_name = chosen.front();
+    res.clean_title = clean_rest;
+    res.matched_token = token;
+    return res;
+  }
+  if (chosen.size() > 1) {
+    res.status = ManualPostRepoMatch::Status::AmbiguousPrefix;
+    res.matched_token = token;
+    res.clean_title = clean_rest;
+    res.matching_repos = chosen;
+    return res;
+  }
+
+  res.status = ManualPostRepoMatch::Status::MissingPrefix;
+  res.clean_title = trimmed;
+  return res;
+}
+
 std::string SyncCoordinator::format_thread_title(uint64_t guild_id,
                                                  const std::string& repo_full_name,
                                                  EntityType type,
                                                  int number,
                                                  const std::string& raw_title) {
   bool shared_forum = false;
+  bool multi_repo_forum = false;
   const auto guild_routes = db_.find_routes_by_guild(guild_id);
   std::optional<uint64_t> issue_forum;
   std::optional<uint64_t> pr_forum;
@@ -2436,20 +2629,20 @@ std::string SyncCoordinator::format_thread_title(uint64_t guild_id,
     shared_forum = true;
   }
 
-  std::string prefix;
-  if (shared_forum) {
-    prefix = (type == EntityType::PullRequest ? "[PR #" : "[Issue #") + std::to_string(number) +
-             "] ";
-  } else {
-    prefix = "[#" + std::to_string(number) + "] ";
+  const std::optional<uint64_t> target_forum =
+      (type == EntityType::PullRequest) ? pr_forum : issue_forum;
+  if (target_forum.has_value()) {
+    std::unordered_set<std::string> forum_repos;
+    for (const auto& r : guild_routes) {
+      if (r.enabled && r.forum_channel_id == *target_forum) {
+        forum_repos.insert(r.repo_full_name);
+      }
+    }
+    multi_repo_forum = forum_repos.size() > 1;
   }
 
-  std::string title = prefix + raw_title;
-  if (title.size() > 100) {
-    title.resize(97);
-    title += "...";
-  }
-  return title;
+  return format_thread_title_parts(repo_full_name, type, number, raw_title, shared_forum,
+                                   multi_repo_forum);
 }
 
 void SyncCoordinator::enqueue_github_to_discord_issue(const IssueOpenedEvent& ev,
@@ -4400,22 +4593,46 @@ void SyncCoordinator::recover_discord_deltas() {
       }
 
       const auto routes = db_.find_routes_by_forum(t.forum_channel_id);
-      std::string repo;
-      bool issues_enabled = false;
+      std::vector<std::string> issue_repos;
       for (const auto& r : routes) {
-        if (r.enabled && r.guild_id == guild_id && r.entity_type == EntityType::Issue) {
-          repo = r.repo_full_name;
-          issues_enabled = true;
-          break;
+        if (r.enabled && r.guild_id == guild_id && r.entity_type == EntityType::Issue &&
+            std::find(issue_repos.begin(), issue_repos.end(), r.repo_full_name) ==
+                issue_repos.end()) {
+          issue_repos.push_back(r.repo_full_name);
         }
       }
-      if (!issues_enabled || repo.empty()) {
+      if (issue_repos.empty()) {
         continue;
       }
 
-      auto binding = db_.find_binding(guild_id, repo);
-      if (!binding.has_value() || discord_snowflake_epoch_sec(t.thread_id) < binding->created_at) {
-        continue;
+      const int64_t created_epoch = static_cast<int64_t>(discord_snowflake_epoch_sec(t.thread_id));
+      std::string matched_repo;
+      if (issue_repos.size() == 1) {
+        matched_repo = issue_repos.front();
+      } else {
+        const auto match = resolve_manual_post_repo_target(t.name, issue_repos);
+        if (match.status == ManualPostRepoMatch::Status::Matched) {
+          matched_repo = match.repo_full_name;
+        }
+      }
+
+      if (!matched_repo.empty()) {
+        auto binding = db_.find_binding(guild_id, matched_repo);
+        if (!binding.has_value() || created_epoch < binding->created_at) {
+          continue;
+        }
+      } else {
+        bool any_bound_before = false;
+        for (const auto& rname : issue_repos) {
+          if (auto binding = db_.find_binding(guild_id, rname);
+              binding.has_value() && created_epoch >= binding->created_at) {
+            any_bound_before = true;
+            break;
+          }
+        }
+        if (!any_bound_before) {
+          continue;
+        }
       }
 
       auto msgs_opt = discord_adapter_.get_messages_after(t.thread_id, t.thread_id - 1, 100);
