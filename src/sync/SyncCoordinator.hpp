@@ -124,6 +124,12 @@ private:
 
   void enqueue_github_to_discord_issue(const IssueOpenedEvent& ev, const ChannelRoute& route);
   bool enqueue_github_comment_to_route(const CommentCreatedEvent& ev, const ChannelRoute& route);
+  std::vector<uint64_t> compute_lifecycle_tags(
+      uint64_t forum_channel_id,
+      const std::vector<uint64_t>& existing_tag_ids,
+      bool strip_workflow,
+      const std::optional<std::string>& add_lifecycle_tag,
+      const std::vector<std::string>& extra_labels = {});
   void trigger_recovery();
   void recovery_loop();
   void recover_github_deltas();

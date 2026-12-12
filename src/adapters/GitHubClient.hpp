@@ -57,6 +57,7 @@ struct GitHubIssueSummary {
   int number = 0;
   EntityType entity_type = EntityType::Issue;
   IssueState state = IssueState::Open;
+  bool merged = false;
   std::optional<std::string> state_reason;
   std::string title;
   std::string body;
@@ -64,6 +65,14 @@ struct GitHubIssueSummary {
   std::string author_avatar_url;
   std::string html_url;
   std::vector<std::string> labels;
+};
+
+struct GitHubPullRequestMergeInfo {
+  bool merged = false;
+  std::string merged_by;
+  std::string merged_by_url;
+  std::string merge_commit_sha;
+  std::string base_branch_label;
 };
 
 struct GitHubCommentSummary {
@@ -132,6 +141,12 @@ public:
                                                     int number,
                                                     std::optional<AuthMode> mode,
                                                     std::optional<int64_t> installation_id);
+
+  std::optional<GitHubPullRequestMergeInfo> get_pull_request_merge_info(
+      const std::string& repo_full_name,
+      int number,
+      std::optional<AuthMode> mode,
+      std::optional<int64_t> installation_id);
 
   GitHubCommentCreateResult create_comment(
       const std::string& repo_full_name,

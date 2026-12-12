@@ -108,6 +108,10 @@ struct IssueStateChangedEvent {
   IssueState new_state = IssueState::Open;
   std::optional<std::string> state_reason;
   std::string actor;
+  bool merged = false;
+  std::string actor_url;
+  std::string merge_commit_sha;
+  std::string base_branch_label;
 };
 
 struct IssueLabelsChangedEvent {

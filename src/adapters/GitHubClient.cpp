@@ -453,6 +453,43 @@ query($owner: String!, $name: String!, $number: Int!) {
   return std::nullopt;
 }
 
+std::optional<GitHubPullRequestMergeInfo> GitHubClient::get_pull_request_merge_info(
+    const std::string& repo_full_name,
+    int number,
+    std::optional<AuthMode> mode,
+    std::optional<int64_t> installation_id) {
+  GitHubHttpResult res = request_authed(
+      repo_full_name, "/repos/" + repo_full_name + "/pulls/" + std::to_string(number), dpp::m_get,
+      "", mode, installation_id);
+  if (!res.is_success()) {
+    return std::nullopt;
+  }
+  auto parsed = json::parse(res.body, nullptr, false);
+  if (parsed.is_discarded() || !parsed.is_object()) {
+    return std::nullopt;
+  }
+
+  GitHubPullRequestMergeInfo info;
+  info.merged = parsed.value("merged", false);
+  if (parsed.contains("merge_commit_sha") && parsed["merge_commit_sha"].is_string()) {
+    info.merge_commit_sha = parsed["merge_commit_sha"].get<std::string>();
+  }
+  if (parsed.contains("merged_by") && parsed["merged_by"].is_object()) {
+    info.merged_by = parsed["merged_by"].value("login", "");
+    info.merged_by_url = parsed["merged_by"].value("html_url", "");
+    if (info.merged_by_url.empty() && !info.merged_by.empty()) {
+      info.merged_by_url = "https://github.com/" + info.merged_by;
+    }
+  }
+  if (parsed.contains("base") && parsed["base"].is_object()) {
+    info.base_branch_label = parsed["base"].value("label", "");
+    if (info.base_branch_label.empty()) {
+      info.base_branch_label = parsed["base"].value("ref", "");
+    }
+  }
+  return info;
+}
+
 GitHubCommentCreateResult GitHubClient::create_comment(
     const std::string& repo_full_name,
     int number,
@@ -524,6 +561,10 @@ GitHubIssueSummary parse_issue_summary(const json& item) {
   s.entity_type = item.contains("pull_request") ? EntityType::PullRequest : EntityType::Issue;
   const std::string st = item.value("state", "open");
   s.state = (st == "closed") ? IssueState::Closed : IssueState::Open;
+  if (item.contains("pull_request") && item["pull_request"].is_object() &&
+      item["pull_request"].contains("merged_at") && !item["pull_request"]["merged_at"].is_null()) {
+    s.merged = true;
+  }
   if (item.contains("state_reason") && item["state_reason"].is_string()) {
     const std::string reason = item["state_reason"].get<std::string>();
     if (!reason.empty()) {

@@ -257,14 +257,24 @@ void WebhookServer::register_routes() {
       const std::string body = safe_string(item, "body");
       const std::string html_url = safe_string(item, "html_url");
       std::string author = "unknown";
+      std::string author_url;
       std::string avatar_url;
       if (item.contains("user") && item["user"].is_object()) {
         author = safe_string(item["user"], "login", "unknown");
+        author_url = safe_string(item["user"], "html_url");
         avatar_url = safe_string(item["user"], "avatar_url");
       }
       std::string actor = author;
+      std::string actor_url = author_url;
       if (payload.contains("sender") && payload["sender"].is_object()) {
         actor = safe_string(payload["sender"], "login", actor);
+        const std::string sender_url = safe_string(payload["sender"], "html_url");
+        if (!sender_url.empty()) {
+          actor_url = sender_url;
+        }
+      }
+      if (actor_url.empty() && !actor.empty()) {
+        actor_url = "https://github.com/" + actor;
       }
 
       if (action == "opened") {
@@ -300,6 +310,27 @@ void WebhookServer::register_routes() {
           ev.state_reason = item["state_reason"].get<std::string>();
         }
         ev.actor = actor;
+        ev.actor_url = actor_url;
+        if (is_pr_event && action == "closed") {
+          ev.merged = item.value("merged", false);
+          if (ev.merged) {
+            if (item.contains("merged_by") && item["merged_by"].is_object()) {
+              const std::string mb = safe_string(item["merged_by"], "login");
+              if (!mb.empty()) {
+                ev.actor = mb;
+                ev.actor_url = safe_string(item["merged_by"], "html_url",
+                                           "https://github.com/" + mb);
+              }
+            }
+            ev.merge_commit_sha = safe_string(item, "merge_commit_sha");
+            if (item.contains("base") && item["base"].is_object()) {
+              ev.base_branch_label = safe_string(item["base"], "label");
+              if (ev.base_branch_label.empty()) {
+                ev.base_branch_label = safe_string(item["base"], "ref");
+              }
+            }
+          }
+        }
         event_handler_(std::move(ev));
       } else if (action == "labeled" || action == "unlabeled") {
         IssueLabelsChangedEvent ev;

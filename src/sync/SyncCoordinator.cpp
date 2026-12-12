@@ -196,6 +196,19 @@ bool is_workflow_status_label(std::string_view label) {
          lower == "duplicate";
 }
 
+bool is_discord_lifecycle_tag(std::string_view label) {
+  const std::string lower = to_lower_ascii(trim_ascii(label));
+  return lower == "closed" || lower == "merged";
+}
+
+std::string format_github_actor_link(const std::string& actor, const std::string& actor_url) {
+  if (actor.empty()) {
+    return "";
+  }
+  const std::string url = actor_url.empty() ? ("https://github.com/" + actor) : actor_url;
+  return "[" + actor + "](<" + url + ">)";
+}
+
 std::optional<uint64_t> parse_thread_id_token(std::string_view raw) {
   std::string s = trim_ascii(raw);
   if (s.size() >= 4 && s.rfind("<#", 0) == 0 && s.back() == '>') {
@@ -1256,20 +1269,27 @@ void SyncCoordinator::handle_mark_command(const dpp::slashcommand_t& event) {
   std::vector<std::string> new_labels;
   new_labels.reserve(base_labels.size() + 1);
   for (const auto& lbl : base_labels) {
-    if (!is_workflow_status_label(lbl)) {
+    if (!is_workflow_status_label(lbl) && !is_discord_lifecycle_tag(lbl)) {
       new_labels.push_back(lbl);
     }
   }
   new_labels.push_back(status);
 
+  const bool marking_duplicate = (status == "duplicate");
+  std::vector<std::string> discord_labels;
+  discord_labels.reserve(new_labels.size() + 1);
+  if (marking_duplicate) {
+    discord_labels.push_back("closed");
+  }
+  discord_labels.insert(discord_labels.end(), new_labels.begin(), new_labels.end());
+
   const auto new_tags = tag_mapper_.github_labels_to_discord_tags(
-      th.forum_channel_id, new_labels, forum_tags,
+      th.forum_channel_id, discord_labels, forum_tags,
       [this](uint64_t fid, const std::string& lbl) {
         return discord_adapter_.create_forum_tag(fid, lbl);
       });
 
   th.applied_tags_json = TagSyncMapper::serialize_tags_json(new_tags);
-  const bool marking_duplicate = (status == "duplicate");
   if (marking_duplicate) {
     th.state = IssueState::Closed;
   }
@@ -1390,6 +1410,16 @@ void SyncCoordinator::handle_close_or_reopen_command(const dpp::slashcommand_t& 
 
   event.thinking(false);
 
+  const auto prev_tags = TagSyncMapper::parse_tags_json(thread_opt->applied_tags_json);
+  const auto new_tags = compute_lifecycle_tags(
+      thread_opt->forum_channel_id, prev_tags, false,
+      closing ? std::optional<std::string>("closed") : std::nullopt);
+  std::optional<std::vector<uint64_t>> updated_tags;
+  if (!TagSyncMapper::tag_sets_equal(new_tags, prev_tags)) {
+    thread_opt->applied_tags_json = TagSyncMapper::serialize_tags_json(new_tags);
+    updated_tags = new_tags;
+  }
+
   thread_opt->state = target_state;
   db_.update(*thread_opt);
 
@@ -1412,6 +1442,9 @@ void SyncCoordinator::handle_close_or_reopen_command(const dpp::slashcommand_t& 
       {"archived", closing},
       {"locked", closing},
   };
+  if (updated_tags.has_value()) {
+    dc_payload["applied_tags"] = *updated_tags;
+  }
   outbox_worker_.enqueue(discord_to_discord_key(thread_id), TargetPlatform::Discord,
                          OutboxAction::UpdateDiscordThread, dc_payload.dump());
 
@@ -1519,6 +1552,16 @@ void SyncCoordinator::handle_import_command(const dpp::slashcommand_t& event) {
       continue;
     }
 
+    std::optional<bool> item_merged;
+    if (item.state == IssueState::Closed && item.entity_type == EntityType::PullRequest) {
+      if (item.merged) {
+        item_merged = true;
+      } else if (auto pr_info = github_client_.get_pull_request_merge_info(
+                     repo, item.number, mode, inst_id)) {
+        item_merged = pr_info->merged;
+      }
+    }
+
     const auto comments =
         github_client_.list_issue_comments(repo, item.number, mode, inst_id);
 
@@ -1539,7 +1582,17 @@ void SyncCoordinator::handle_import_command(const dpp::slashcommand_t& event) {
         ev.author = item.author;
         ev.author_avatar_url = item.author_avatar_url;
         ev.html_url = item.html_url;
-        ev.labels = item.labels;
+        if (item.state == IssueState::Closed) {
+          ev.labels.push_back(
+              (item.entity_type == EntityType::PullRequest && item_merged.value_or(false))
+                  ? "merged"
+                  : "closed");
+        }
+        for (const auto& lbl : item.labels) {
+          if (!is_discord_lifecycle_tag(lbl)) {
+            ev.labels.push_back(lbl);
+          }
+        }
         enqueue_github_to_discord_issue(ev, route);
         ++queued_threads;
       } else {
@@ -1574,6 +1627,7 @@ void SyncCoordinator::handle_import_command(const dpp::slashcommand_t& event) {
             {"forum_channel_id", route.forum_channel_id},
             {"archived", true},
             {"locked", true},
+            {"sync_state", "closed"},
         };
         outbox_worker_.enqueue(github_ordering_key(repo, item.number, route.forum_channel_id),
                                TargetPlatform::Discord, OutboxAction::UpdateDiscordThread,
@@ -1906,10 +1960,21 @@ void SyncCoordinator::on_discord_thread_update(const DiscordThreadEvent& event) 
   }
 
   bool dirty = false;
+  std::optional<std::vector<uint64_t>> lifecycle_tags_to_apply;
   const IssueState desired_state = event.archived ? IssueState::Closed : IssueState::Open;
   if (desired_state != thread_opt->state) {
     thread_opt->state = desired_state;
     dirty = true;
+
+    const auto cur_tags = TagSyncMapper::parse_tags_json(thread_opt->applied_tags_json);
+    const auto next_tags = compute_lifecycle_tags(
+        thread_opt->forum_channel_id, event.applied_tags.empty() ? cur_tags : event.applied_tags,
+        false,
+        desired_state == IssueState::Closed ? std::optional<std::string>("closed") : std::nullopt);
+    if (!TagSyncMapper::tag_sets_equal(next_tags, event.applied_tags)) {
+      thread_opt->applied_tags_json = TagSyncMapper::serialize_tags_json(next_tags);
+      lifecycle_tags_to_apply = next_tags;
+    }
 
     json payload = {
         {"guild_id", thread_opt->guild_id},
@@ -1919,6 +1984,16 @@ void SyncCoordinator::on_discord_thread_update(const DiscordThreadEvent& event) 
     };
     outbox_worker_.enqueue(discord_to_github_key(thread_opt->thread_id), TargetPlatform::GitHub,
                            OutboxAction::SetIssueState, payload.dump());
+  }
+
+  if (lifecycle_tags_to_apply.has_value()) {
+    json tag_payload = {
+        {"thread_id", thread_opt->thread_id},
+        {"guild_id", thread_opt->guild_id},
+        {"applied_tags", *lifecycle_tags_to_apply},
+    };
+    outbox_worker_.enqueue(discord_to_discord_key(thread_opt->thread_id), TargetPlatform::Discord,
+                           OutboxAction::UpdateDiscordThread, tag_payload.dump());
   }
 
   if (!event.name.empty() && event.name != thread_opt->title) {
@@ -1936,21 +2011,40 @@ void SyncCoordinator::on_discord_thread_update(const DiscordThreadEvent& event) 
   }
 
   const auto prev_tags = TagSyncMapper::parse_tags_json(thread_opt->applied_tags_json);
-  if (!TagSyncMapper::tag_sets_equal(event.applied_tags, prev_tags)) {
+  if (!lifecycle_tags_to_apply.has_value() &&
+      !TagSyncMapper::tag_sets_equal(event.applied_tags, prev_tags)) {
+    const auto forum_tags = discord_adapter_.get_forum_tags(thread_opt->forum_channel_id);
+    auto filter_gh_labels = [&](const std::vector<uint64_t>& tag_ids) {
+      std::vector<std::string> out;
+      for (const auto& lbl :
+           tag_mapper_.discord_tags_to_github_labels(thread_opt->forum_channel_id, tag_ids,
+                                                     forum_tags)) {
+        if (!is_discord_lifecycle_tag(lbl)) {
+          out.push_back(lbl);
+        }
+      }
+      return out;
+    };
+    const auto prev_gh_labels = filter_gh_labels(prev_tags);
+    const auto next_gh_labels = filter_gh_labels(event.applied_tags);
+
     thread_opt->applied_tags_json = TagSyncMapper::serialize_tags_json(event.applied_tags);
     dirty = true;
 
-    const auto forum_tags = discord_adapter_.get_forum_tags(thread_opt->forum_channel_id);
-    const auto labels = tag_mapper_.discord_tags_to_github_labels(
-        thread_opt->forum_channel_id, event.applied_tags, forum_tags);
-    json payload = {
-        {"guild_id", thread_opt->guild_id},
-        {"repo", thread_opt->repo_full_name},
-        {"number", thread_opt->number},
-        {"labels", labels},
-    };
-    outbox_worker_.enqueue(discord_to_github_key(thread_opt->thread_id), TargetPlatform::GitHub,
-                           OutboxAction::SyncLabels, payload.dump());
+    auto sorted_prev = prev_gh_labels;
+    auto sorted_next = next_gh_labels;
+    std::sort(sorted_prev.begin(), sorted_prev.end());
+    std::sort(sorted_next.begin(), sorted_next.end());
+    if (sorted_prev != sorted_next) {
+      json payload = {
+          {"guild_id", thread_opt->guild_id},
+          {"repo", thread_opt->repo_full_name},
+          {"number", thread_opt->number},
+          {"labels", next_gh_labels},
+      };
+      outbox_worker_.enqueue(discord_to_github_key(thread_opt->thread_id), TargetPlatform::GitHub,
+                             OutboxAction::SyncLabels, payload.dump());
+    }
   }
 
   if (dirty) {
@@ -2127,6 +2221,53 @@ void SyncCoordinator::handle_issue_edited(const IssueEditedEvent& ev) {
   }
 }
 
+std::vector<uint64_t> SyncCoordinator::compute_lifecycle_tags(
+    uint64_t forum_channel_id,
+    const std::vector<uint64_t>& existing_tag_ids,
+    bool strip_workflow,
+    const std::optional<std::string>& add_lifecycle_tag,
+    const std::vector<std::string>& extra_labels) {
+  const auto forum_tags = discord_adapter_.get_forum_tags(forum_channel_id);
+  const auto existing_labels =
+      tag_mapper_.discord_tags_to_github_labels(forum_channel_id, existing_tag_ids, forum_tags);
+
+  std::vector<std::string> next_labels;
+  auto push_unique = [&](const std::string& lbl) {
+    if (lbl.empty()) return;
+    const std::string lower = to_lower_ascii(lbl);
+    for (const auto& existing : next_labels) {
+      if (to_lower_ascii(existing) == lower) {
+        return;
+      }
+    }
+    next_labels.push_back(lbl);
+  };
+
+  if (add_lifecycle_tag.has_value()) {
+    push_unique(*add_lifecycle_tag);
+  }
+  for (const auto& lbl : extra_labels) {
+    if (!is_discord_lifecycle_tag(lbl)) {
+      push_unique(lbl);
+    }
+  }
+  for (const auto& lbl : existing_labels) {
+    if (is_discord_lifecycle_tag(lbl)) {
+      continue;
+    }
+    if (strip_workflow && is_workflow_status_label(lbl)) {
+      continue;
+    }
+    push_unique(lbl);
+  }
+
+  return tag_mapper_.github_labels_to_discord_tags(
+      forum_channel_id, next_labels, forum_tags,
+      [this](uint64_t fid, const std::string& lbl) {
+        return discord_adapter_.create_forum_tag(fid, lbl);
+      });
+}
+
 void SyncCoordinator::handle_issue_state_changed(const IssueStateChangedEvent& ev) {
   const auto threads = db_.find_threads_by_issue(ev.repo_full_name, ev.number);
   if (threads.empty()) {
@@ -2134,14 +2275,25 @@ void SyncCoordinator::handle_issue_state_changed(const IssueStateChangedEvent& e
   }
 
   const bool closed = (ev.new_state == IssueState::Closed);
+  const bool merged_pr = (closed && ev.entity_type == EntityType::PullRequest && ev.merged);
   const bool is_duplicate =
-      (closed && ev.state_reason.has_value() && *ev.state_reason == "duplicate");
+      (closed && !merged_pr && ev.state_reason.has_value() && *ev.state_reason == "duplicate");
 
   std::optional<int> canonical_issue_num;
   if (is_duplicate) {
     const auto [mode, inst_id] = resolve_repo_auth(threads.front().guild_id, ev.repo_full_name);
     canonical_issue_num =
         github_client_.find_duplicate_canonical_issue(ev.repo_full_name, ev.number, mode, inst_id);
+  }
+
+  std::optional<std::string> lifecycle_tag;
+  if (closed) {
+    lifecycle_tag = merged_pr ? "merged" : "closed";
+  }
+
+  std::vector<std::string> extra_labels;
+  if (is_duplicate) {
+    extra_labels.push_back("duplicate");
   }
 
   for (auto th : threads) {
@@ -2151,34 +2303,35 @@ void SyncCoordinator::handle_issue_state_changed(const IssueStateChangedEvent& e
     th.state = ev.new_state;
 
     std::optional<std::vector<uint64_t>> updated_tags;
-    if (is_duplicate) {
-      const auto forum_tags = discord_adapter_.get_forum_tags(th.forum_channel_id);
-      auto labels = tag_mapper_.discord_tags_to_github_labels(
-          th.forum_channel_id, TagSyncMapper::parse_tags_json(th.applied_tags_json), forum_tags);
-      std::vector<std::string> next_labels;
-      for (const auto& l : labels) {
-        if (!is_workflow_status_label(l)) {
-          next_labels.push_back(l);
-        }
-      }
-      next_labels.push_back("duplicate");
-      auto new_tags = tag_mapper_.github_labels_to_discord_tags(
-          th.forum_channel_id, next_labels, forum_tags,
-          [this](uint64_t fid, const std::string& lbl) {
-            return discord_adapter_.create_forum_tag(fid, lbl);
-          });
-      if (!TagSyncMapper::tag_sets_equal(new_tags,
-                                         TagSyncMapper::parse_tags_json(th.applied_tags_json))) {
-        th.applied_tags_json = TagSyncMapper::serialize_tags_json(new_tags);
-        updated_tags = std::move(new_tags);
-      }
+    const auto prev_tags = TagSyncMapper::parse_tags_json(th.applied_tags_json);
+    const auto new_tags = compute_lifecycle_tags(
+        th.forum_channel_id, prev_tags, is_duplicate || merged_pr, lifecycle_tag, extra_labels);
+    if (!TagSyncMapper::tag_sets_equal(new_tags, prev_tags)) {
+      th.applied_tags_json = TagSyncMapper::serialize_tags_json(new_tags);
+      updated_tags = new_tags;
     }
     db_.update(th);
 
-    std::string notice = (ev.entity_type == EntityType::PullRequest ? "Pull Request #" : "Issue #") +
-                         std::to_string(ev.number) + " was **" +
-                         issue_state_to_string(ev.new_state) + "**";
-    if (is_duplicate) {
+    const std::string actor_md = format_github_actor_link(ev.actor, ev.actor_url);
+    std::string notice;
+    if (merged_pr) {
+      const std::string who = actor_md.empty() ? "Someone" : actor_md;
+      if (!ev.merge_commit_sha.empty()) {
+        const std::string short_sha =
+            ev.merge_commit_sha.substr(0, std::min<std::size_t>(7, ev.merge_commit_sha.size()));
+        const std::string commit_url =
+            "https://github.com/" + ev.repo_full_name + "/commit/" + ev.merge_commit_sha;
+        const std::string commit_md = "[`" + short_sha + "`](<" + commit_url + ">)";
+        const std::string branch_md =
+            !ev.base_branch_label.empty() ? ("`" + ev.base_branch_label + "`") : "`unknown`";
+        notice = who + " merged commit " + commit_md + " into " + branch_md;
+      } else {
+        notice = who + " merged Pull Request #" + std::to_string(ev.number);
+        if (!ev.base_branch_label.empty()) {
+          notice += " into `" + ev.base_branch_label + "`";
+        }
+      }
+    } else if (is_duplicate) {
       notice = (ev.entity_type == EntityType::PullRequest ? "Pull Request #" : "Issue #") +
                std::to_string(ev.number) + " was closed as a **duplicate**";
       if (canonical_issue_num.has_value()) {
@@ -2201,13 +2354,22 @@ void SyncCoordinator::handle_issue_state_changed(const IssueStateChangedEvent& e
           notice += " of #" + std::to_string(*canonical_issue_num);
         }
       }
-    } else if (closed && ev.state_reason.has_value() && !ev.state_reason->empty()) {
-      notice += " as `" + *ev.state_reason + "`";
+      if (!actor_md.empty()) {
+        notice += " by " + actor_md;
+      }
+      notice += " on GitHub.";
+    } else {
+      notice = (ev.entity_type == EntityType::PullRequest ? "Pull Request #" : "Issue #") +
+               std::to_string(ev.number) + " was **" +
+               issue_state_to_string(ev.new_state) + "**";
+      if (closed && ev.state_reason.has_value() && !ev.state_reason->empty()) {
+        notice += " as `" + *ev.state_reason + "`";
+      }
+      if (!actor_md.empty()) {
+        notice += " by " + actor_md;
+      }
+      notice += " on GitHub.";
     }
-    if (!ev.actor.empty()) {
-      notice += " by **" + ev.actor + "**";
-    }
-    notice += " on GitHub.";
 
     json msg_payload = {
         {"thread_id", th.thread_id},
@@ -2237,13 +2399,33 @@ void SyncCoordinator::handle_issue_labels_changed(const IssueLabelsChangedEvent&
   const auto threads = db_.find_threads_by_issue(ev.repo_full_name, ev.number);
   for (auto th : threads) {
     const auto forum_tags = discord_adapter_.get_forum_tags(th.forum_channel_id);
+    const auto existing_tags = TagSyncMapper::parse_tags_json(th.applied_tags_json);
+
+    std::vector<std::string> effective_labels;
+    if (th.state == IssueState::Closed) {
+      const auto current_names =
+          tag_mapper_.discord_tags_to_github_labels(th.forum_channel_id, existing_tags, forum_tags);
+      std::string preserved_lifecycle = "closed";
+      for (const auto& name : current_names) {
+        if (to_lower_ascii(trim_ascii(name)) == "merged") {
+          preserved_lifecycle = "merged";
+          break;
+        }
+      }
+      effective_labels.push_back(preserved_lifecycle);
+    }
+    for (const auto& lbl : ev.labels) {
+      if (!is_discord_lifecycle_tag(lbl)) {
+        effective_labels.push_back(lbl);
+      }
+    }
+
     const auto new_tags = tag_mapper_.github_labels_to_discord_tags(
-        th.forum_channel_id, ev.labels, forum_tags,
+        th.forum_channel_id, effective_labels, forum_tags,
         [this](uint64_t fid, const std::string& label) {
           return discord_adapter_.create_forum_tag(fid, label);
         });
 
-    const auto existing_tags = TagSyncMapper::parse_tags_json(th.applied_tags_json);
     if (TagSyncMapper::tag_sets_equal(new_tags, existing_tags)) {
       continue;
     }
@@ -3151,6 +3333,15 @@ void SyncCoordinator::recover_github_deltas() {
         continue;
       }
 
+      std::optional<GitHubPullRequestMergeInfo> pr_merge_info;
+      auto ensure_pr_merge_info = [&]() {
+        if (!pr_merge_info.has_value() && item.entity_type == EntityType::PullRequest &&
+            item.state == IssueState::Closed) {
+          pr_merge_info =
+              github_client_.get_pull_request_merge_info(repo, item.number, mode, inst_id);
+        }
+      };
+
       bool any_existing = false;
       for (const auto& route : routes) {
         const std::string qkey =
@@ -3166,6 +3357,20 @@ void SyncCoordinator::recover_github_deltas() {
         recently_queued_gh_issues_.insert(qkey);
         ++queued_issues;
 
+        std::vector<std::string> open_labels;
+        if (item.state == IssueState::Closed) {
+          ensure_pr_merge_info();
+          const bool is_merged =
+              item.entity_type == EntityType::PullRequest &&
+              (item.merged || (pr_merge_info.has_value() && pr_merge_info->merged));
+          open_labels.push_back(is_merged ? "merged" : "closed");
+        }
+        for (const auto& lbl : item.labels) {
+          if (!is_discord_lifecycle_tag(lbl)) {
+            open_labels.push_back(lbl);
+          }
+        }
+
         IssueOpenedEvent ev{repo,
                             item.number,
                             item.entity_type,
@@ -3174,7 +3379,7 @@ void SyncCoordinator::recover_github_deltas() {
                             item.author,
                             item.author_avatar_url,
                             item.html_url,
-                            item.labels,
+                            std::move(open_labels),
                             inst_id};
         enqueue_github_to_discord_issue(ev, route);
 
@@ -3199,9 +3404,29 @@ void SyncCoordinator::recover_github_deltas() {
                                              item.body, item.author, item.labels});
         handle_issue_labels_changed(
             IssueLabelsChangedEvent{repo, item.number, item.entity_type, item.labels});
-        handle_issue_state_changed(
-            IssueStateChangedEvent{repo, item.number, item.entity_type, item.state,
-                                   item.state_reason, item.author});
+
+        IssueStateChangedEvent sev;
+        sev.repo_full_name = repo;
+        sev.number = item.number;
+        sev.entity_type = item.entity_type;
+        sev.new_state = item.state;
+        sev.state_reason = item.state_reason;
+        sev.actor = item.author;
+        if (item.state == IssueState::Closed && item.entity_type == EntityType::PullRequest) {
+          ensure_pr_merge_info();
+          if (pr_merge_info.has_value()) {
+            sev.merged = pr_merge_info->merged;
+            if (!pr_merge_info->merged_by.empty()) {
+              sev.actor = pr_merge_info->merged_by;
+              sev.actor_url = pr_merge_info->merged_by_url;
+            }
+            sev.merge_commit_sha = pr_merge_info->merge_commit_sha;
+            sev.base_branch_label = pr_merge_info->base_branch_label;
+          } else {
+            sev.merged = item.merged;
+          }
+        }
+        handle_issue_state_changed(sev);
       }
     }
 
