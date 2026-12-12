@@ -43,6 +43,8 @@ struct DiscordMessageEvent {
   std::string author_avatar_url;
   bool is_bot = false;
   std::optional<uint64_t> webhook_id;
+  std::optional<uint64_t> reply_to_message_id;
+  std::optional<uint64_t> reply_to_channel_id;
   std::string content;
   std::vector<DiscordAttachmentRef> attachments;
 };
@@ -150,6 +152,7 @@ public:
   std::optional<uint64_t> create_forum_tag(uint64_t forum_channel_id, const std::string& name);
 
   DiscordThreadFetchResult get_thread(uint64_t thread_id);
+  std::optional<DiscordMessageEvent> get_message(uint64_t channel_id, uint64_t message_id);
   std::optional<std::vector<DiscordMessageEvent>> get_messages_after(uint64_t channel_id,
                                                                      uint64_t after_message_id,
                                                                      uint64_t limit = 100);

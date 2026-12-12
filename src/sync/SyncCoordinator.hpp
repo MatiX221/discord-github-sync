@@ -122,6 +122,8 @@ private:
                                   EntityType type,
                                   int number,
                                   const std::string& raw_title);
+  DiscordToGitHubContext build_discord_md_context(const DiscordMessageEvent& event) const;
+  std::string translate_discord_message_with_reply(const DiscordMessageEvent& event);
 
   void enqueue_github_to_discord_issue(const IssueOpenedEvent& ev, const ChannelRoute& route);
   bool enqueue_github_comment_to_route(const CommentCreatedEvent& ev, const ChannelRoute& route);

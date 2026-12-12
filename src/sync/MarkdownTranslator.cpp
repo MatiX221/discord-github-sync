@@ -690,6 +690,111 @@ std::string MarkdownTranslator::truncate_for_discord(std::string_view text,
   return out;
 }
 
+std::string MarkdownTranslator::format_reply_quote(std::string_view author,
+                                                   std::string_view body,
+                                                   std::size_t max_chars) {
+  std::string normalized;
+  normalized.reserve(body.size());
+  for (std::size_t i = 0; i < body.size(); ++i) {
+    if (body[i] == '\r') {
+      if (i + 1 < body.size() && body[i + 1] == '\n') {
+        ++i;
+      }
+      normalized.push_back('\n');
+    } else {
+      normalized.push_back(body[i]);
+    }
+  }
+
+  // Strip bot fallback attribution header if replying to a non-webhook mirrored GitHub comment.
+  if (!author.empty()) {
+    const std::string fallback_prefix = "**" + std::string(author) + "** on GitHub:\n";
+    if (normalized.rfind(fallback_prefix, 0) == 0) {
+      normalized.erase(0, fallback_prefix.size());
+    }
+  }
+
+  while (!normalized.empty() &&
+         (normalized.front() == ' ' || normalized.front() == '\t' || normalized.front() == '\n')) {
+    normalized.erase(normalized.begin());
+  }
+  while (!normalized.empty() &&
+         (normalized.back() == ' ' || normalized.back() == '\t' || normalized.back() == '\n')) {
+    normalized.pop_back();
+  }
+  if (normalized.empty()) {
+    return "";
+  }
+
+  // Keep up to 4 lines and max_chars bytes (UTF-8 boundary safe) so reply quotes stay compact.
+  std::string excerpt;
+  std::size_t lines = 0;
+  std::size_t pos = 0;
+  bool truncated = false;
+  while (pos < normalized.size()) {
+    const auto nl = normalized.find('\n', pos);
+    std::string_view line = (nl == std::string_view::npos)
+                                ? std::string_view(normalized).substr(pos)
+                                : std::string_view(normalized).substr(pos, nl - pos);
+    if (!excerpt.empty()) {
+      if (lines >= 4 || excerpt.size() + 1 >= max_chars) {
+        truncated = true;
+        break;
+      }
+      excerpt.push_back('\n');
+    }
+    if (excerpt.size() + line.size() > max_chars) {
+      std::size_t take = (max_chars > excerpt.size()) ? (max_chars - excerpt.size()) : 0;
+      while (take > 0 && (static_cast<unsigned char>(line[take]) & 0xC0U) == 0x80U) {
+        --take;
+      }
+      excerpt.append(line.substr(0, take));
+      truncated = true;
+      break;
+    }
+    excerpt.append(line);
+    ++lines;
+    if (nl == std::string_view::npos) {
+      break;
+    }
+    pos = nl + 1;
+  }
+
+  while (!excerpt.empty() &&
+         (excerpt.back() == ' ' || excerpt.back() == '\t' || excerpt.back() == '\n')) {
+    excerpt.pop_back();
+  }
+  if (excerpt.empty()) {
+    return "";
+  }
+  if (truncated) {
+    excerpt += "...";
+  }
+
+  std::string out;
+  if (!author.empty()) {
+    out += "> **" + std::string(author) + "** wrote:\n";
+  }
+  std::size_t p = 0;
+  while (p <= excerpt.size()) {
+    const auto nl = excerpt.find('\n', p);
+    const std::string_view l = (nl == std::string_view::npos)
+                                   ? std::string_view(excerpt).substr(p)
+                                   : std::string_view(excerpt).substr(p, nl - p);
+    out += ">";
+    if (!l.empty()) {
+      out.push_back(' ');
+      out.append(l);
+    }
+    if (nl == std::string_view::npos) {
+      break;
+    }
+    out.push_back('\n');
+    p = nl + 1;
+  }
+  return out;
+}
+
 std::string MarkdownTranslator::content_hash(std::string_view text) {
   uint64_t h1 = 14695981039346656037ULL;
   uint64_t h2 = 1099511628211ULL ^ static_cast<uint64_t>(text.size());

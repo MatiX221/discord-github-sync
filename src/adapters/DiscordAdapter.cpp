@@ -121,6 +121,13 @@ DiscordMessageEvent to_discord_message_event(const dpp::message& msg) {
   if (msg.webhook_id != 0) {
     ev.webhook_id = static_cast<uint64_t>(msg.webhook_id);
   }
+  if (msg.message_reference.message_id != 0 &&
+      msg.message_reference.type == dpp::mrt_default) {
+    ev.reply_to_message_id = static_cast<uint64_t>(msg.message_reference.message_id);
+    if (msg.message_reference.channel_id != 0) {
+      ev.reply_to_channel_id = static_cast<uint64_t>(msg.message_reference.channel_id);
+    }
+  }
   ev.content = msg.content;
   ev.attachments = convert_attachments(msg.attachments);
   return ev;
@@ -834,6 +841,33 @@ DiscordThreadFetchResult DiscordAdapter::get_thread(uint64_t thread_id) {
 
   if (future.wait_for(kDiscordRestTimeout) != std::future_status::ready) {
     return {};
+  }
+  return future.get();
+}
+
+std::optional<DiscordMessageEvent> DiscordAdapter::get_message(uint64_t channel_id,
+                                                               uint64_t message_id) {
+  if (channel_id == 0 || message_id == 0) {
+    return std::nullopt;
+  }
+  auto promise = std::make_shared<std::promise<std::optional<DiscordMessageEvent>>>();
+  auto future = promise->get_future();
+
+  cluster_.message_get(
+      dpp::snowflake(message_id), dpp::snowflake(channel_id),
+      [promise](const dpp::confirmation_callback_t& cc) {
+        std::optional<DiscordMessageEvent> out;
+        if (!cc.is_error()) {
+          out = to_discord_message_event(std::get<dpp::message>(cc.value));
+        }
+        try {
+          promise->set_value(std::move(out));
+        } catch (const std::future_error&) {
+        }
+      });
+
+  if (future.wait_for(kDiscordRestTimeout) != std::future_status::ready) {
+    return std::nullopt;
   }
   return future.get();
 }

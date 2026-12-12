@@ -58,6 +58,10 @@ public:
       std::string_view fallback_url = {},
       std::size_t max_len = kDefaultDiscordTruncateLimit);
 
+  static std::string format_reply_quote(std::string_view author,
+                                        std::string_view body,
+                                        std::size_t max_chars = 250);
+
   // Deterministic content fingerprint for echo-loop edit detection.
   static std::string content_hash(std::string_view text);
 };

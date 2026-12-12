@@ -1754,11 +1754,8 @@ void SyncCoordinator::on_discord_thread_delete(const DiscordThreadDeleteEvent& e
   }
 }
 
-void SyncCoordinator::on_discord_message_create(const DiscordMessageEvent& event) {
-  if (event.is_bot || event.webhook_id.has_value()) {
-    return;
-  }
-
+DiscordToGitHubContext SyncCoordinator::build_discord_md_context(
+    const DiscordMessageEvent& event) const {
   DiscordToGitHubContext md_ctx;
   md_ctx.resolve_username = [this](uint64_t id) { return discord_adapter_.resolve_username(id); };
   md_ctx.resolve_channel_name = [this](uint64_t id) {
@@ -1766,6 +1763,48 @@ void SyncCoordinator::on_discord_message_create(const DiscordMessageEvent& event
   };
   md_ctx.resolve_role_name = [this](uint64_t id) { return discord_adapter_.resolve_role_name(id); };
   md_ctx.attachments = event.attachments;
+  return md_ctx;
+}
+
+std::string SyncCoordinator::translate_discord_message_with_reply(
+    const DiscordMessageEvent& event) {
+  std::string translated =
+      MarkdownTranslator::discord_to_github(event.content, build_discord_md_context(event));
+  if (translated.empty()) {
+    return "";
+  }
+
+  if (event.reply_to_message_id.has_value()) {
+    const uint64_t ref_channel_id = event.reply_to_channel_id.value_or(event.channel_id);
+    if (auto ref_msg = discord_adapter_.get_message(ref_channel_id, *event.reply_to_message_id)) {
+      std::string ref_author = ref_msg->author_username;
+      std::string ref_raw = ref_msg->content;
+      if (ref_msg->is_bot && !ref_msg->webhook_id.has_value()) {
+        constexpr std::string_view kMarker = "** on GitHub:\n";
+        if (ref_raw.rfind("**", 0) == 0) {
+          const auto marker_pos = ref_raw.find(kMarker, 2);
+          if (marker_pos != std::string::npos && marker_pos < 80) {
+            ref_author = ref_raw.substr(2, marker_pos - 2);
+            ref_raw.erase(0, marker_pos + kMarker.size());
+          }
+        }
+      }
+      const std::string ref_translated =
+          MarkdownTranslator::discord_to_github(ref_raw, build_discord_md_context(*ref_msg));
+      const std::string quote = MarkdownTranslator::format_reply_quote(ref_author, ref_translated);
+      if (!quote.empty()) {
+        translated = quote + "\n\n" + translated;
+      }
+    }
+  }
+
+  return translated;
+}
+
+void SyncCoordinator::on_discord_message_create(const DiscordMessageEvent& event) {
+  if (event.is_bot || event.webhook_id.has_value()) {
+    return;
+  }
 
   if (event.message_id == event.channel_id) {
     std::optional<PendingThreadCreate> pending;
@@ -1781,7 +1820,8 @@ void SyncCoordinator::on_discord_message_create(const DiscordMessageEvent& event
       return;
     }
 
-    const std::string translated = MarkdownTranslator::discord_to_github(event.content, md_ctx);
+    const std::string translated =
+        MarkdownTranslator::discord_to_github(event.content, build_discord_md_context(event));
     const std::string fallback_body = format_discord_fallback_body(
         translated, event.author_username, event.author_avatar_url, true);
     const auto forum_tags = discord_adapter_.get_forum_tags(pending->forum_channel_id);
@@ -1823,7 +1863,7 @@ void SyncCoordinator::on_discord_message_create(const DiscordMessageEvent& event
     return;
   }
 
-  const std::string translated = MarkdownTranslator::discord_to_github(event.content, md_ctx);
+  const std::string translated = translate_discord_message_with_reply(event);
   if (translated.empty()) {
     return;
   }
@@ -1871,15 +1911,10 @@ void SyncCoordinator::on_discord_message_update(const DiscordMessageEvent& event
     return;
   }
 
-  DiscordToGitHubContext md_ctx;
-  md_ctx.resolve_username = [this](uint64_t id) { return discord_adapter_.resolve_username(id); };
-  md_ctx.resolve_channel_name = [this](uint64_t id) {
-    return discord_adapter_.resolve_channel_name(id);
-  };
-  md_ctx.resolve_role_name = [this](uint64_t id) { return discord_adapter_.resolve_role_name(id); };
-  md_ctx.attachments = event.attachments;
-
-  const std::string translated = MarkdownTranslator::discord_to_github(event.content, md_ctx);
+  const std::string translated =
+      msg_opt->is_starter
+          ? MarkdownTranslator::discord_to_github(event.content, build_discord_md_context(event))
+          : translate_discord_message_with_reply(event);
   const std::string avatar =
       !event.author_avatar_url.empty() ? event.author_avatar_url : msg_opt->author_avatar_url;
   const std::string uname =
