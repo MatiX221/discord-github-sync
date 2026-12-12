@@ -141,6 +141,9 @@ Copy [`.env.example`](./.env.example) to `.env` and fill in your values. Startup
 | `DB_URI` | No | `/data/sync.db` | SQLite file path or connection URI: PostgreSQL (`postgres://...` / `postgresql://...`), MySQL/MariaDB (`mysql://...` / `mariadb://...`), or MongoDB (`mongodb://...` / `mongodb+srv://...`). Also honors `DB_PATH` if `DB_URI` is unset. |
 | `DB_DRIVER` | No | `auto` | Storage backend selector (`auto`, `sqlite`, `postgres`, `postgresql`, `mysql`, `mariadb`, `mongodb`, or `mongo`). When `auto`, inferred automatically from `DB_URI`. |
 | `OUTBOX_MAX_RETRIES` | No | `10` | Maximum delivery attempts per queued outbox job before halting that thread's queue. |
+| `LOG_LEVEL` | No | `info` | Minimum log severity (`debug`, `info`, `warn`, `error`, or `none`). |
+| `LOG_FILE` | No | `<db_dir>/sync.log` or `/data/sync.log` | Log file path (also logs to console). Leave empty for default (`sync.log` alongside SQLite DB or `/data/sync.log`), or set `none`/`off` for console-only logging. |
+| `LOG_MAX_SIZE_MB` | No | `10` | Maximum size in MB for the single log file before trimming oldest lines from the top (`0` disables size trimming). |
 | `GITHUB_PAT` | Conditional | `""` | GitHub Personal Access Token for PAT auth mode. Required if GitHub App credentials are not set. |
 | `GITHUB_APP_ID` | Conditional | `""` | Numeric GitHub App ID. |
 | `GITHUB_APP_PRIVATE_KEY_PATH` | Conditional | `""` | Path inside the container/host to the GitHub App `.pem` private key (e.g. `/data/github-app.pem`). |

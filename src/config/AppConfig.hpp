@@ -3,7 +3,10 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
+
+#include "logging/Logger.hpp"
 
 namespace syncbot {
 
@@ -23,6 +26,10 @@ struct AppConfig {
   std::string github_client_secret;
 
   int outbox_max_retries = 10;
+
+  LogLevel log_level = LogLevel::Info;
+  std::optional<std::filesystem::path> log_file;
+  int log_max_size_mb = 10;
 
   bool has_pat() const noexcept {
     return !github_pat.empty();

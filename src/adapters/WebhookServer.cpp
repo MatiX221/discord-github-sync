@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "auth/WebhookSignature.hpp"
+#include "logging/Logger.hpp"
 #include "models/ChannelRoute.hpp"
 #include "models/SyncedTypes.hpp"
 
@@ -122,6 +123,7 @@ void WebhookServer::register_routes() {
 
   server_->Get("/oauth/callback", [this](const httplib::Request& req, httplib::Response& res) {
     if (!oauth_handler_) {
+      Logger::warn("[oauth] Callback rejected: OAuth verification disabled");
       res.status = 501;
       res.set_content(render_oauth_html(false, "OAuth verification is not enabled on this server."),
                       "text/html; charset=utf-8");
@@ -130,15 +132,33 @@ void WebhookServer::register_routes() {
     const std::string code = req.get_param_value("code");
     const std::string state = req.get_param_value("state");
     if (code.empty() || state.empty()) {
+      Logger::warn("[oauth] Callback rejected: missing 'code' or 'state' parameter");
       res.status = 400;
       res.set_content(render_oauth_html(false, "Missing 'code' or 'state' query parameter."),
                       "text/html; charset=utf-8");
       return;
     }
 
-    auto [ok, msg] = oauth_handler_(code, state);
-    res.status = ok ? 200 : 400;
-    res.set_content(render_oauth_html(ok, msg), "text/html; charset=utf-8");
+    try {
+      auto [ok, msg] = oauth_handler_(code, state);
+      if (ok) {
+        Logger::info("[oauth] Callback succeeded: " + msg);
+      } else {
+        Logger::warn("[oauth] Callback failed: " + msg);
+      }
+      res.status = ok ? 200 : 400;
+      res.set_content(render_oauth_html(ok, msg), "text/html; charset=utf-8");
+    } catch (const std::exception& ex) {
+      Logger::error(std::string("[oauth] Unhandled exception in OAuth callback: ") + ex.what());
+      res.status = 500;
+      res.set_content(render_oauth_html(false, "Internal server error during OAuth callback."),
+                      "text/html; charset=utf-8");
+    } catch (...) {
+      Logger::error("[oauth] Unknown exception in OAuth callback");
+      res.status = 500;
+      res.set_content(render_oauth_html(false, "Internal server error during OAuth callback."),
+                      "text/html; charset=utf-8");
+    }
   });
 
   auto webhook_handler = [this](const httplib::Request& req, httplib::Response& res) {
@@ -146,16 +166,16 @@ void WebhookServer::register_routes() {
     const std::string delivery = req.get_header_value("X-GitHub-Delivery");
     const std::string signature = req.get_header_value("X-Hub-Signature-256");
     if (!WebhookSignature::verify_sha256(webhook_secret_, req.body, signature)) {
-      std::cerr << "[webhook] 401 invalid signature for event=" << gh_event
-                << " delivery=" << delivery << " (check GITHUB_WEBHOOK_SECRET matches GitHub App / repo webhook)"
-                << std::endl;
+      Logger::warn("[webhook] 401 invalid signature for event=" + gh_event +
+                   " delivery=" + delivery +
+                   " (check GITHUB_WEBHOOK_SECRET matches GitHub App / repo webhook)");
       res.status = 401;
       res.set_content("invalid signature", "text/plain");
       return;
     }
 
     if (gh_event == "ping") {
-      std::cout << "[webhook] ping ok (delivery=" << delivery << ")" << std::endl;
+      Logger::info("[webhook] ping ok (delivery=" + delivery + ")");
       res.status = 200;
       res.set_content("pong", "text/plain");
       return;
@@ -163,8 +183,8 @@ void WebhookServer::register_routes() {
 
     auto payload = json::parse(req.body, nullptr, false);
     if (payload.is_discarded() || !payload.is_object()) {
-      std::cerr << "[webhook] 400 invalid json for event=" << gh_event
-                << " delivery=" << delivery << std::endl;
+      Logger::warn("[webhook] 400 invalid json for event=" + gh_event +
+                   " delivery=" + delivery);
       res.status = 400;
       res.set_content("invalid json", "text/plain");
       return;
@@ -175,16 +195,17 @@ void WebhookServer::register_routes() {
     if (payload.contains("repository") && payload["repository"].is_object()) {
       repo_name = safe_string(payload["repository"], "full_name");
     }
-    std::cout << "[webhook] event=" << gh_event << " action=" << action
-              << (repo_name.empty() ? "" : (" repo=" + repo_name))
-              << " delivery=" << delivery << std::endl;
+    Logger::info("[webhook] event=" + gh_event + " action=" + action +
+                 (repo_name.empty() ? "" : (" repo=" + repo_name)) +
+                 " delivery=" + delivery);
     std::optional<int64_t> installation_id;
     if (payload.contains("installation") && payload["installation"].is_object() &&
         payload["installation"].contains("id")) {
       installation_id = payload["installation"]["id"].get<int64_t>();
     }
 
-    if (gh_event == "installation" || gh_event == "installation_repositories") {
+    try {
+      if (gh_event == "installation" || gh_event == "installation_repositories") {
       if (installation_id.has_value() && event_handler_) {
         InstallationEvent ev;
         ev.installation_id = *installation_id;
@@ -238,6 +259,8 @@ void WebhookServer::register_routes() {
       const bool is_pr_event = (gh_event == "pull_request");
       const char* item_key = is_pr_event ? "pull_request" : "issue";
       if (!payload.contains(item_key) || !payload[item_key].is_object()) {
+        Logger::warn("[webhook] 400 missing " + std::string(item_key) + " object for event=" +
+                     gh_event + " delivery=" + delivery);
         res.status = 400;
         res.set_content("missing issue/pull_request object", "text/plain");
         return;
@@ -379,6 +402,7 @@ void WebhookServer::register_routes() {
     } else if (gh_event == "issue_comment") {
       if (!payload.contains("issue") || !payload["issue"].is_object() ||
           !payload.contains("comment") || !payload["comment"].is_object()) {
+        Logger::warn("[webhook] 400 missing issue/comment object for delivery=" + delivery);
         res.status = 400;
         res.set_content("missing issue/comment object", "text/plain");
         return;
@@ -424,7 +448,26 @@ void WebhookServer::register_routes() {
         ev.number = number;
         ev.comment_id = comment_id;
         event_handler_(std::move(ev));
+      } else {
+        Logger::debug("[webhook] Ignored issue_comment action=" + action +
+                      " delivery=" + delivery);
       }
+    } else {
+      Logger::debug("[webhook] Ignored unhandled event=" + gh_event +
+                    " action=" + action + " delivery=" + delivery);
+    }
+    } catch (const std::exception& ex) {
+      Logger::error("[webhook] Unhandled exception handling event=" + gh_event +
+                    " action=" + action + " delivery=" + delivery + ": " + ex.what());
+      res.status = 500;
+      res.set_content("internal error", "text/plain");
+      return;
+    } catch (...) {
+      Logger::error("[webhook] Unknown exception handling event=" + gh_event +
+                    " action=" + action + " delivery=" + delivery);
+      res.status = 500;
+      res.set_content("internal error", "text/plain");
+      return;
     }
 
     res.status = 200;
@@ -443,10 +486,13 @@ void WebhookServer::start() {
 
   if (!server_->bind_to_port(host_, static_cast<int>(port_))) {
     running_.store(false);
+    Logger::error("[webhook] Failed to bind HTTP server to " + host_ + ":" +
+                  std::to_string(port_));
     throw std::runtime_error("WebhookServer failed to bind to " + host_ + ":" +
                              std::to_string(port_));
   }
 
+  Logger::info("[webhook] HTTP server bound on " + host_ + ":" + std::to_string(port_));
   listen_thread_ = std::thread([this]() {
     server_->listen_after_bind();
   });
@@ -463,6 +509,7 @@ void WebhookServer::stop() {
   if (listen_thread_.joinable()) {
     listen_thread_.join();
   }
+  Logger::info("[webhook] HTTP server stopped");
 }
 
 }  // namespace syncbot

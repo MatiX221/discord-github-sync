@@ -27,6 +27,7 @@
 #include <utility>
 #include <vector>
 
+#include "logging/Logger.hpp"
 #include "models/ChannelRoute.hpp"
 #include "models/OutboxJob.hpp"
 #include "models/RepoBinding.hpp"
@@ -35,6 +36,11 @@
 namespace syncbot {
 
 namespace {
+
+[[noreturn]] void throw_mysql_error(const std::string& msg) {
+  Logger::error("[mysql] " + msg);
+  throw std::runtime_error(msg);
+}
 
 std::string to_lower_ascii(std::string_view sv) {
   std::string out(sv);
@@ -145,12 +151,13 @@ public:
   MySqlStmt(MYSQL* conn, const char* sql) : conn_(conn) {
     stmt_ = mysql_stmt_init(conn_);
     if (!stmt_) {
-      throw std::runtime_error("MySQL mysql_stmt_init failed (out of memory)");
+      throw_mysql_error("MySQL mysql_stmt_init failed (out of memory)");
     }
     if (mysql_stmt_prepare(stmt_, sql, static_cast<unsigned long>(std::strlen(sql))) != 0) {
       std::string err = mysql_stmt_error(stmt_);
       mysql_stmt_close(stmt_);
       stmt_ = nullptr;
+      Logger::error("[mysql] Statement prepare failed: " + err);
       throw std::runtime_error("MySQL prepare failed: " + err);
     }
   }
@@ -214,7 +221,7 @@ public:
     execute();
 
     if (mysql_stmt_store_result(stmt_) != 0) {
-      throw std::runtime_error(std::string("MySQL store_result failed: ") + mysql_stmt_error(stmt_));
+      throw_mysql_error(std::string("MySQL store_result failed: ") + mysql_stmt_error(stmt_));
     }
 
     const unsigned int ncols = mysql_stmt_field_count(stmt_);
@@ -224,8 +231,8 @@ public:
 
     result_meta_ = mysql_stmt_result_metadata(stmt_);
     if (!result_meta_) {
-      throw std::runtime_error(std::string("MySQL result_metadata failed: ") +
-                               mysql_stmt_error(stmt_));
+      throw_mysql_error(std::string("MySQL result_metadata failed: ") +
+                        mysql_stmt_error(stmt_));
     }
     MYSQL_FIELD* fields = mysql_fetch_fields(result_meta_);
 
@@ -260,7 +267,7 @@ public:
     }
 
     if (mysql_stmt_bind_result(stmt_, out_binds.data()) != 0) {
-      throw std::runtime_error(std::string("MySQL bind_result failed: ") + mysql_stmt_error(stmt_));
+      throw_mysql_error(std::string("MySQL bind_result failed: ") + mysql_stmt_error(stmt_));
     }
 
     std::vector<MySqlRow> rows;
@@ -270,8 +277,8 @@ public:
         break;
       }
       if (rc != 0 && rc != MYSQL_DATA_TRUNCATED) {
-        throw std::runtime_error(std::string("MySQL stmt_fetch failed: ") +
-                                 mysql_stmt_error(stmt_));
+        throw_mysql_error(std::string("MySQL stmt_fetch failed: ") +
+                          mysql_stmt_error(stmt_));
       }
 
       MySqlRow row(ncols);
@@ -299,8 +306,8 @@ public:
           col_bind.is_null = &fetched_null;
           col_bind.error = &fetched_err;
           if (mysql_stmt_fetch_column(stmt_, &col_bind, i, 0) != 0) {
-            throw std::runtime_error(std::string("MySQL fetch_column failed: ") +
-                                     mysql_stmt_error(stmt_));
+            throw_mysql_error(std::string("MySQL fetch_column failed: ") +
+                              mysql_stmt_error(stmt_));
           }
           if (fetched_len < row.str_vals[i].size()) {
             row.str_vals[i].resize(fetched_len);
@@ -334,6 +341,7 @@ private:
 
   ParamSlot& ensure_slot(std::size_t idx_1_based) {
     if (idx_1_based == 0) {
+      Logger::error("[mysql] MySQL bind index must be >= 1");
       throw std::invalid_argument("MySQL bind index must be >= 1");
     }
     while (params_.size() < idx_1_based) {
@@ -345,7 +353,7 @@ private:
   void execute() {
     const unsigned long expected = mysql_stmt_param_count(stmt_);
     if (params_.size() != expected) {
-      throw std::runtime_error("MySQL parameter count mismatch");
+      throw_mysql_error("MySQL parameter count mismatch");
     }
     if (expected > 0) {
       std::vector<MYSQL_BIND> binds(expected);
@@ -378,12 +386,14 @@ private:
         }
       }
       if (mysql_stmt_bind_param(stmt_, binds.data()) != 0) {
-        throw std::runtime_error(std::string("MySQL bind_param failed: ") + mysql_stmt_error(stmt_));
+        throw_mysql_error(std::string("MySQL bind_param failed: ") + mysql_stmt_error(stmt_));
       }
     }
 
     if (mysql_stmt_execute(stmt_) != 0) {
-      throw std::runtime_error(std::string("MySQL execute failed: ") + mysql_stmt_error(stmt_));
+      std::string err = mysql_stmt_error(stmt_);
+      Logger::error("[mysql] Statement execute failed: " + err);
+      throw std::runtime_error("MySQL execute failed: " + err);
     }
   }
 
@@ -481,7 +491,7 @@ MySqlConnectionConfig parse_mysql_uri(const std::string& uri) {
   } else if (starts_with_icase(sv, "mariadb://")) {
     sv.remove_prefix(10);
   } else {
-    throw std::runtime_error("Invalid MySQL URI scheme (expected mysql:// or mariadb://)");
+    throw_mysql_error("Invalid MySQL URI scheme (expected mysql:// or mariadb://)");
   }
 
   if (const auto frag = sv.find('#'); frag != std::string_view::npos) {
@@ -496,12 +506,12 @@ MySqlConnectionConfig parse_mysql_uri(const std::string& uri) {
 
   const auto slash = sv.find('/');
   if (slash == std::string_view::npos) {
-    throw std::runtime_error("MySQL URI must include a database name (mysql://.../database)");
+    throw_mysql_error("MySQL URI must include a database name (mysql://.../database)");
   }
   const std::string_view authority = sv.substr(0, slash);
   const std::string_view db_part = sv.substr(slash + 1);
   if (db_part.empty()) {
-    throw std::runtime_error("MySQL URI database name cannot be empty");
+    throw_mysql_error("MySQL URI database name cannot be empty");
   }
 
   MySqlConnectionConfig cfg;
@@ -520,26 +530,26 @@ MySqlConnectionConfig parse_mysql_uri(const std::string& uri) {
   }
 
   if (hostport.empty()) {
-    throw std::runtime_error("MySQL URI must include a hostname");
+    throw_mysql_error("MySQL URI must include a hostname");
   }
 
   if (hostport.front() == '[') {
     const auto rbracket = hostport.find(']');
     if (rbracket == std::string_view::npos) {
-      throw std::runtime_error("Malformed IPv6 host in MySQL URI");
+      throw_mysql_error("Malformed IPv6 host in MySQL URI");
     }
     cfg.host = std::string(hostport.substr(1, rbracket - 1));
     const std::string_view rest = hostport.substr(rbracket + 1);
     if (!rest.empty()) {
       if (rest.front() != ':' || rest.size() == 1) {
-        throw std::runtime_error("Malformed port in MySQL URI");
+        throw_mysql_error("Malformed port in MySQL URI");
       }
       unsigned int p = 0;
       const auto* b = rest.data() + 1;
       const auto* e = rest.data() + rest.size();
       const auto [ptr, ec] = std::from_chars(b, e, p);
       if (ec != std::errc{} || ptr != e || p == 0 || p > 65535) {
-        throw std::runtime_error("Invalid MySQL port in URI");
+        throw_mysql_error("Invalid MySQL port in URI");
       }
       cfg.port = static_cast<uint16_t>(p);
     }
@@ -547,12 +557,12 @@ MySqlConnectionConfig parse_mysql_uri(const std::string& uri) {
     cfg.host = std::string(hostport.substr(0, colon));
     const std::string_view port_sv = hostport.substr(colon + 1);
     if (port_sv.empty()) {
-      throw std::runtime_error("Empty port in MySQL URI");
+      throw_mysql_error("Empty port in MySQL URI");
     }
     unsigned int p = 0;
     const auto [ptr, ec] = std::from_chars(port_sv.data(), port_sv.data() + port_sv.size(), p);
     if (ec != std::errc{} || ptr != port_sv.data() + port_sv.size() || p == 0 || p > 65535) {
-      throw std::runtime_error("Invalid MySQL port in URI");
+      throw_mysql_error("Invalid MySQL port in URI");
     }
     cfg.port = static_cast<uint16_t>(p);
   } else {
@@ -606,7 +616,7 @@ void MySqlSyncDatabase::connect_locked() {
 
   MYSQL* conn = mysql_init(nullptr);
   if (!conn) {
-    throw std::runtime_error("MySQL mysql_init failed");
+    throw_mysql_error("MySQL mysql_init failed");
   }
 
   mysql_options(conn, MYSQL_SET_CHARSET_NAME, "utf8mb4");
@@ -642,6 +652,8 @@ void MySqlSyncDatabase::connect_locked() {
                           0)) {
     std::string err = mysql_error(conn);
     mysql_close(conn);
+    Logger::error("[mysql] Failed to connect to " + config_.host + ":" +
+                  std::to_string(config_.port) + "/" + config_.database + ": " + err);
     throw std::runtime_error("Failed to connect to MySQL at " + config_.host + ":" +
                              std::to_string(config_.port) + "/" + config_.database + ": " + err);
   }
@@ -649,6 +661,8 @@ void MySqlSyncDatabase::connect_locked() {
   impl_->conn = conn;
   exec_sql("SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci");
   exec_sql("SET time_zone = '+00:00'");
+  Logger::info("[mysql] Connected to MySQL/MariaDB at " + config_.host + ":" +
+               std::to_string(config_.port) + "/" + config_.database);
 }
 
 void MySqlSyncDatabase::ensure_connected() {
@@ -656,14 +670,20 @@ void MySqlSyncDatabase::ensure_connected() {
     return;
   }
   if (!impl_->schema_initialized) {
-    throw std::runtime_error("MySQL database is not initialized");
+    throw_mysql_error("MySQL database is not initialized");
+  }
+  if (impl_->conn != nullptr) {
+    Logger::warn("[mysql] Database connection lost; reconnecting to " + config_.host + ":" +
+                 std::to_string(config_.port));
   }
   connect_locked();
 }
 
 void MySqlSyncDatabase::exec_sql(const char* sql) {
   if (mysql_query(impl_->conn, sql) != 0) {
-    throw std::runtime_error(std::string("MySQL query failed: ") + mysql_error(impl_->conn));
+    const std::string err = mysql_error(impl_->conn);
+    Logger::error("[mysql] Query failed: " + err);
+    throw std::runtime_error("MySQL query failed: " + err);
   }
   // Drain any result sets from multi-statements if ever issued
   while (mysql_next_result(impl_->conn) == 0) {
@@ -1668,10 +1688,21 @@ std::optional<PendingVerification> MySqlSyncDatabase::consume_pending_verificati
 
     exec_sql("COMMIT");
     return result;
-  } catch (...) {
+  } catch (const std::exception& ex) {
+    Logger::error(std::string("[mysql] consume_pending_verification failed; rolling back: ") +
+                  ex.what());
     try {
       exec_sql("ROLLBACK");
-    } catch (...) {
+    } catch (const std::exception& rb_ex) {
+      Logger::error(std::string("[mysql] ROLLBACK failed: ") + rb_ex.what());
+    }
+    throw;
+  } catch (...) {
+    Logger::error("[mysql] consume_pending_verification failed with unknown error; rolling back");
+    try {
+      exec_sql("ROLLBACK");
+    } catch (const std::exception& rb_ex) {
+      Logger::error(std::string("[mysql] ROLLBACK failed: ") + rb_ex.what());
     }
     throw;
   }

@@ -12,10 +12,16 @@
 #include <utility>
 #include <vector>
 
+#include "logging/Logger.hpp"
 #include "models/EnumCodec.hpp"
 
 namespace syncbot {
 namespace {
+
+[[noreturn]] void throw_pg_error(const std::string& msg) {
+  Logger::error("[postgres] " + msg);
+  throw std::runtime_error(msg);
+}
 
 bool starts_with_icase(std::string_view s, std::string_view prefix) {
   if (s.size() < prefix.size()) {
@@ -114,7 +120,7 @@ public:
     int64_t v = 0;
     const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
     if (ec != std::errc{} || ptr != s.data() + s.size()) {
-      throw std::runtime_error("Invalid signed integer value from PostgreSQL: '" + s + "'");
+      throw_pg_error("Invalid signed integer value from PostgreSQL: '" + s + "'");
     }
     return v;
   }
@@ -130,7 +136,7 @@ public:
     uint64_t v = 0;
     const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
     if (ec != std::errc{} || ptr != s.data() + s.size()) {
-      throw std::runtime_error("Invalid unsigned integer value from PostgreSQL: '" + s + "'");
+      throw_pg_error("Invalid unsigned integer value from PostgreSQL: '" + s + "'");
     }
     return v;
   }
@@ -158,13 +164,13 @@ public:
     PgResultPtr res(PQexecParams(conn, sql, static_cast<int>(ptrs_.size()), nullptr,
                                  ptrs_.empty() ? nullptr : ptrs_.data(), nullptr, nullptr, 0));
     if (!res.get()) {
-      throw std::runtime_error(std::string("PostgreSQL out of memory executing query: ") +
-                               PQerrorMessage(conn));
+      throw_pg_error(std::string("PostgreSQL out of memory executing query: ") +
+                     PQerrorMessage(conn));
     }
     const ExecStatusType st = PQresultStatus(res.get());
     if (st != PGRES_COMMAND_OK && st != PGRES_TUPLES_OK) {
-      throw std::runtime_error(std::string("PostgreSQL query failed: ") +
-                               PQresultErrorMessage(res.get()));
+      throw_pg_error(std::string("PostgreSQL query failed: ") +
+                     PQresultErrorMessage(res.get()));
     }
     return res;
   }
@@ -266,7 +272,7 @@ PostgresConnectionConfig parse_postgres_uri(const std::string& uri) {
     scheme = "postgresql://";
     sv.remove_prefix(13);
   } else {
-    throw std::runtime_error(
+    throw_pg_error(
         "Invalid PostgreSQL URI scheme (expected postgres:// or postgresql://)");
   }
 
@@ -282,13 +288,13 @@ PostgresConnectionConfig parse_postgres_uri(const std::string& uri) {
 
   const auto slash = sv.find('/');
   if (slash == std::string_view::npos) {
-    throw std::runtime_error(
+    throw_pg_error(
         "PostgreSQL URI must include a database name (postgresql://.../database)");
   }
   const std::string_view authority = sv.substr(0, slash);
   const std::string_view db_part = sv.substr(slash + 1);
   if (db_part.empty()) {
-    throw std::runtime_error("PostgreSQL URI database name cannot be empty");
+    throw_pg_error("PostgreSQL URI database name cannot be empty");
   }
 
   PostgresConnectionConfig cfg;
@@ -307,26 +313,26 @@ PostgresConnectionConfig parse_postgres_uri(const std::string& uri) {
   }
 
   if (hostport.empty()) {
-    throw std::runtime_error("PostgreSQL URI must include a hostname");
+    throw_pg_error("PostgreSQL URI must include a hostname");
   }
 
   if (hostport.front() == '[') {
     const auto rbracket = hostport.find(']');
     if (rbracket == std::string_view::npos) {
-      throw std::runtime_error("Malformed IPv6 host in PostgreSQL URI");
+      throw_pg_error("Malformed IPv6 host in PostgreSQL URI");
     }
     cfg.host = std::string(hostport.substr(1, rbracket - 1));
     const std::string_view rest = hostport.substr(rbracket + 1);
     if (!rest.empty()) {
       if (rest.front() != ':' || rest.size() == 1) {
-        throw std::runtime_error("Malformed port in PostgreSQL URI");
+        throw_pg_error("Malformed port in PostgreSQL URI");
       }
       unsigned int p = 0;
       const auto* b = rest.data() + 1;
       const auto* e = rest.data() + rest.size();
       const auto [ptr, ec] = std::from_chars(b, e, p);
       if (ec != std::errc{} || ptr != e || p == 0 || p > 65535) {
-        throw std::runtime_error("Invalid PostgreSQL port in URI");
+        throw_pg_error("Invalid PostgreSQL port in URI");
       }
       cfg.port = static_cast<uint16_t>(p);
     }
@@ -334,12 +340,12 @@ PostgresConnectionConfig parse_postgres_uri(const std::string& uri) {
     cfg.host = std::string(hostport.substr(0, colon));
     const std::string_view port_sv = hostport.substr(colon + 1);
     if (port_sv.empty()) {
-      throw std::runtime_error("Empty port in PostgreSQL URI");
+      throw_pg_error("Empty port in PostgreSQL URI");
     }
     unsigned int p = 0;
     const auto [ptr, ec] = std::from_chars(port_sv.data(), port_sv.data() + port_sv.size(), p);
     if (ec != std::errc{} || ptr != port_sv.data() + port_sv.size() || p == 0 || p > 65535) {
-      throw std::runtime_error("Invalid PostgreSQL port in URI");
+      throw_pg_error("Invalid PostgreSQL port in URI");
     }
     cfg.port = static_cast<uint16_t>(p);
   } else {
@@ -403,17 +409,21 @@ void PostgresSyncDatabase::connect_locked() {
 
   PGconn* conn = PQconnectdb(config_.normalized_uri.c_str());
   if (!conn) {
-    throw std::runtime_error("PostgreSQL PQconnectdb returned null");
+    throw_pg_error("PostgreSQL PQconnectdb returned null");
   }
   if (PQstatus(conn) != CONNECTION_OK) {
     std::string err = PQerrorMessage(conn);
     PQfinish(conn);
+    Logger::error("[postgres] Failed to connect to " + config_.host + ":" +
+                  std::to_string(config_.port) + "/" + config_.database + ": " + err);
     throw std::runtime_error("Failed to connect to PostgreSQL at " + config_.host + ":" +
                              std::to_string(config_.port) + "/" + config_.database + ": " + err);
   }
 
   impl_->conn = conn;
   exec_sql("SET TIME ZONE 'UTC'");
+  Logger::info("[postgres] Connected to PostgreSQL at " + config_.host + ":" +
+               std::to_string(config_.port) + "/" + config_.database);
 }
 
 void PostgresSyncDatabase::ensure_connected() {
@@ -424,7 +434,11 @@ void PostgresSyncDatabase::ensure_connected() {
     }
   }
   if (!impl_->schema_initialized) {
-    throw std::runtime_error("PostgreSQL database is not initialized");
+    throw_pg_error("PostgreSQL database is not initialized");
+  }
+  if (impl_->conn != nullptr) {
+    Logger::warn("[postgres] Database connection lost; reconnecting to " + config_.host + ":" +
+                 std::to_string(config_.port));
   }
   connect_locked();
 }
@@ -432,13 +446,15 @@ void PostgresSyncDatabase::ensure_connected() {
 void PostgresSyncDatabase::exec_sql(const char* sql) {
   PgResultPtr res(PQexec(impl_->conn, sql));
   if (!res.get()) {
-    throw std::runtime_error(std::string("PostgreSQL exec_sql failed: ") +
-                             PQerrorMessage(impl_->conn));
+    const std::string err = PQerrorMessage(impl_->conn);
+    Logger::error("[postgres] exec_sql failed: " + err);
+    throw std::runtime_error("PostgreSQL exec_sql failed: " + err);
   }
   const ExecStatusType st = PQresultStatus(res.get());
   if (st != PGRES_COMMAND_OK && st != PGRES_TUPLES_OK && st != PGRES_EMPTY_QUERY) {
-    throw std::runtime_error(std::string("PostgreSQL query failed: ") +
-                             PQresultErrorMessage(res.get()));
+    const std::string err = PQresultErrorMessage(res.get());
+    Logger::error("[postgres] Query failed: " + err);
+    throw std::runtime_error("PostgreSQL query failed: " + err);
   }
 }
 
@@ -611,6 +627,7 @@ void PostgresSyncDatabase::initialize() {
   }
 
   impl_->schema_initialized = true;
+  Logger::info("[postgres] Schema verified");
 }
 
 void PostgresSyncDatabase::shutdown() {
@@ -796,7 +813,7 @@ int64_t PostgresSyncDatabase::insert(const OutboxJob& job) {
     RETURNING id
   )sql");
   if (res.rows() == 0) {
-    throw std::runtime_error("PostgreSQL INSERT INTO outbox_jobs returned no id");
+    throw_pg_error("PostgreSQL INSERT INTO outbox_jobs returned no id");
   }
   return res.col_int64(0, 0);
 }
@@ -1471,10 +1488,21 @@ std::optional<PendingVerification> PostgresSyncDatabase::consume_pending_verific
 
     exec_sql("COMMIT");
     return result;
-  } catch (...) {
+  } catch (const std::exception& ex) {
+    Logger::error(std::string("[postgres] consume_pending_verification failed; rolling back: ") +
+                  ex.what());
     try {
       exec_sql("ROLLBACK");
-    } catch (...) {
+    } catch (const std::exception& rb_ex) {
+      Logger::error(std::string("[postgres] ROLLBACK failed: ") + rb_ex.what());
+    }
+    throw;
+  } catch (...) {
+    Logger::error("[postgres] consume_pending_verification failed with unknown error; rolling back");
+    try {
+      exec_sql("ROLLBACK");
+    } catch (const std::exception& rb_ex) {
+      Logger::error(std::string("[postgres] ROLLBACK failed: ") + rb_ex.what());
     }
     throw;
   }

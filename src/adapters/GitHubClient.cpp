@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "auth/IGitHubAuthProvider.hpp"
+#include "logging/Logger.hpp"
 #include "models/ChannelRoute.hpp"
 #include "models/RepoBinding.hpp"
 #include "models/SyncedTypes.hpp"
@@ -157,12 +158,20 @@ GitHubHttpResult GitHubClient::request_raw(
       headers);
 
   if (future.wait_for(kHttpTimeout) != std::future_status::ready) {
+    Logger::warn("[github] HTTP request timed out: " + url);
     GitHubHttpResult timeout_res;
     timeout_res.status = 0;
     timeout_res.error_message = "GitHub HTTP request timed out";
     return timeout_res;
   }
-  return future.get();
+  GitHubHttpResult result = future.get();
+  if (result.status == 0 || result.status == 429 || result.status >= 500) {
+    Logger::warn("[github] Request failed (" + std::to_string(result.status) + ", " +
+                 result.error_message + "): " + url);
+  } else if (result.status >= 400) {
+    Logger::debug("[github] HTTP " + std::to_string(result.status) + " for " + url);
+  }
+  return result;
 }
 
 GitHubHttpResult GitHubClient::request_authed(
@@ -174,6 +183,7 @@ GitHubHttpResult GitHubClient::request_authed(
     std::optional<int64_t> installation_id,
     const std::optional<std::string>& user_token_override) {
   if (!is_valid_repo_name(repo_full_name)) {
+    Logger::warn("[github] Rejected request for invalid repository name: " + repo_full_name);
     GitHubHttpResult invalid;
     invalid.status = 400;
     invalid.error_message = "Invalid repository name: " + repo_full_name;
@@ -225,13 +235,19 @@ std::optional<int64_t> GitHubClient::fetch_repo_installation_id(
   GitHubHttpResult res = request_raw(
       "https://api.github.com/repos/" + repo_full_name + "/installation", dpp::m_get, "", headers);
   if (!res.is_success()) {
+    Logger::debug("[github] No installation found for " + repo_full_name + " (HTTP " +
+                  std::to_string(res.status) + ")");
     return std::nullopt;
   }
   auto parsed = json::parse(res.body, nullptr, false);
   if (parsed.is_discarded() || !parsed.contains("id") || !parsed["id"].is_number_integer()) {
+    Logger::warn("[github] Invalid installation payload for " + repo_full_name);
     return std::nullopt;
   }
-  return parsed["id"].get<int64_t>();
+  const int64_t inst_id = parsed["id"].get<int64_t>();
+  Logger::debug("[github] Resolved installation " + std::to_string(inst_id) + " for " +
+                repo_full_name);
+  return inst_id;
 }
 
 GitHubRepoCheck GitHubClient::verify_repo(const std::string& repo_full_name,
@@ -246,6 +262,8 @@ GitHubRepoCheck GitHubClient::verify_repo(const std::string& repo_full_name,
     if (!res.is_success()) {
       check.error_message =
           res.error_message.empty() ? "Failed to verify repository" : res.error_message;
+      Logger::warn("[github] verify_repo failed for " + repo_full_name + ": " +
+                   check.error_message);
       return check;
     }
 
@@ -264,6 +282,7 @@ GitHubRepoCheck GitHubClient::verify_repo(const std::string& repo_full_name,
     return check;
   } catch (const std::exception& ex) {
     check.error_message = ex.what();
+    Logger::warn("[github] verify_repo exception for " + repo_full_name + ": " + ex.what());
     return check;
   }
 }
@@ -292,6 +311,11 @@ GitHubIssueCreateResult GitHubClient::create_issue(
     if (!parsed.is_discarded()) {
       out.issue_number = parsed.value("number", 0);
       out.html_url = parsed.value("html_url", "");
+      Logger::debug("[github] Created issue #" + std::to_string(out.issue_number) + " in " +
+                    repo_full_name);
+    } else {
+      Logger::warn("[github] create_issue succeeded but response JSON was invalid for " +
+                   repo_full_name);
     }
   }
   return out;
@@ -580,6 +604,11 @@ GitHubCommentCreateResult GitHubClient::create_comment(
     if (!parsed.is_discarded()) {
       out.comment_id = parsed.value<int64_t>("id", 0);
       out.html_url = parsed.value("html_url", "");
+      Logger::debug("[github] Created comment id=" + std::to_string(out.comment_id) + " on " +
+                    repo_full_name + "#" + std::to_string(number));
+    } else {
+      Logger::warn("[github] create_comment succeeded but response JSON was invalid for " +
+                   repo_full_name + "#" + std::to_string(number));
     }
   }
   return out;
@@ -723,12 +752,15 @@ std::vector<GitHubIssueSummary> GitHubClient::list_issues(const std::string& rep
                            "&sort=created&direction=asc&per_page=" + std::to_string(per_page);
   GitHubHttpResult res = request_authed(repo_full_name, path, dpp::m_get, "", mode, installation_id);
   if (!res.is_success()) {
-    throw std::runtime_error("GitHub list_issues failed (HTTP " + std::to_string(res.status) +
-                             "): " + res.body);
+    const std::string msg = "GitHub list_issues failed (HTTP " + std::to_string(res.status) +
+                            "): " + res.body;
+    Logger::error("[github] " + msg);
+    throw std::runtime_error(msg);
   }
 
   auto parsed = json::parse(res.body, nullptr, false);
   if (parsed.is_discarded() || !parsed.is_array()) {
+    Logger::error("[github] list_issues returned invalid JSON for " + repo_full_name);
     throw std::runtime_error("GitHub list_issues returned invalid JSON");
   }
 
@@ -873,11 +905,13 @@ std::optional<GitHubOAuthToken> GitHubClient::exchange_oauth_code_full(
   GitHubHttpResult res =
       request_raw("https://github.com/login/oauth/access_token", dpp::m_post, payload.dump(), headers);
   if (!res.is_success()) {
+    Logger::warn("[github] OAuth code exchange HTTP failed (" + std::to_string(res.status) + ")");
     return std::nullopt;
   }
   auto parsed = json::parse(res.body, nullptr, false);
   if (parsed.is_discarded() || !parsed.contains("access_token") ||
       !parsed["access_token"].is_string()) {
+    Logger::warn("[github] OAuth code exchange response missing access_token");
     return std::nullopt;
   }
   GitHubOAuthToken out;
@@ -912,11 +946,13 @@ std::optional<GitHubOAuthToken> GitHubClient::refresh_oauth_token(
   GitHubHttpResult res =
       request_raw("https://github.com/login/oauth/access_token", dpp::m_post, payload.dump(), headers);
   if (!res.is_success()) {
+    Logger::warn("[github] OAuth token refresh HTTP failed (" + std::to_string(res.status) + ")");
     return std::nullopt;
   }
   auto parsed = json::parse(res.body, nullptr, false);
   if (parsed.is_discarded() || !parsed.contains("access_token") ||
       !parsed["access_token"].is_string()) {
+    Logger::warn("[github] OAuth token refresh response missing access_token");
     return std::nullopt;
   }
   GitHubOAuthToken out;
@@ -944,10 +980,13 @@ std::optional<std::string> GitHubClient::fetch_authenticated_login(
   };
   GitHubHttpResult res = request_raw("https://api.github.com/user", dpp::m_get, "", headers);
   if (!res.is_success()) {
+    Logger::warn("[github] fetch_authenticated_login failed (HTTP " +
+                 std::to_string(res.status) + ")");
     return std::nullopt;
   }
   auto parsed = json::parse(res.body, nullptr, false);
   if (parsed.is_discarded() || !parsed.contains("login") || !parsed["login"].is_string()) {
+    Logger::warn("[github] fetch_authenticated_login returned unexpected JSON payload");
     return std::nullopt;
   }
   return parsed["login"].get<std::string>();
@@ -968,6 +1007,8 @@ bool GitHubClient::user_has_repo_write_access(const std::string& user_access_tok
   GitHubHttpResult res =
       request_raw("https://api.github.com/repos/" + repo_full_name, dpp::m_get, "", headers);
   if (!res.is_success()) {
+    Logger::warn("[github] user_has_repo_write_access check failed for " + repo_full_name +
+                 " (HTTP " + std::to_string(res.status) + ")");
     return false;
   }
 

@@ -28,6 +28,7 @@
 #include "auth/GitHubAppAuthProvider.hpp"
 #include "auth/HybridAuthProvider.hpp"
 #include "config/AppConfig.hpp"
+#include "logging/Logger.hpp"
 #include "models/ChannelRoute.hpp"
 #include "models/OutboxJob.hpp"
 #include "models/RepoBinding.hpp"
@@ -315,7 +316,11 @@ std::optional<uint64_t> parse_thread_id_token(std::string_view raw) {
     if (id >= 100000000000000ULL) {
       return id;
     }
+  } catch (const std::exception& ex) {
+    Logger::debug(std::string("[perms] Resolved permission lookup threw (using guild cache fallback): ") +
+                  ex.what());
   } catch (...) {
+    Logger::debug("[perms] Resolved permission lookup threw unknown error (using guild cache fallback)");
   }
   return std::nullopt;
 }
@@ -496,9 +501,9 @@ void SyncCoordinator::wire_discord_events() {
     try {
       fn();
     } catch (const std::exception& ex) {
-      std::cerr << "[discord] Unhandled exception in " << name << ": " << ex.what() << std::endl;
+      Logger::error(std::string("[discord] Unhandled exception in ") + name + ": " + ex.what());
     } catch (...) {
-      std::cerr << "[discord] Unknown unhandled exception in " << name << std::endl;
+      Logger::error(std::string("[discord] Unknown unhandled exception in ") + name);
     }
   };
 
@@ -510,8 +515,8 @@ void SyncCoordinator::wire_discord_events() {
     try {
       on_slash_command(ev);
     } catch (const std::exception& ex) {
-      std::cerr << "[discord] Unhandled exception in on_slash_command (cmd="
-                << ev.command.get_command_name() << "): " << ex.what() << std::endl;
+      Logger::error("[discord] Unhandled exception in on_slash_command (cmd=" +
+                    ev.command.get_command_name() + "): " + ex.what());
       try {
         ev.reply(dpp::message("An internal error occurred while running this command; please try "
                               "again.")
@@ -519,7 +524,7 @@ void SyncCoordinator::wire_discord_events() {
       } catch (...) {
       }
     } catch (...) {
-      std::cerr << "[discord] Unknown unhandled exception in on_slash_command" << std::endl;
+      Logger::error("[discord] Unknown unhandled exception in on_slash_command");
     }
   };
   cb.on_autocomplete = [this, run_guarded](const dpp::autocomplete_t& ev) {
@@ -761,6 +766,9 @@ void SyncCoordinator::on_ready(const dpp::ready_t& /*event*/) {
 
 void SyncCoordinator::on_slash_command(const dpp::slashcommand_t& event) {
   const std::string cmd = event.command.get_command_name();
+  Logger::debug("[slash] /" + cmd +
+                " user=" + std::to_string(static_cast<uint64_t>(event.command.get_issuing_user().id)) +
+                " guild=" + std::to_string(static_cast<uint64_t>(event.command.guild_id)));
   if (cmd == "bind") {
     handle_bind_command(event);
   } else if (cmd == "unbind") {
@@ -1091,7 +1099,8 @@ void SyncCoordinator::handle_bind_command(const dpp::slashcommand_t& event) {
   if (auth_opt.has_value()) {
     try {
       selected_mode = auth_mode_from_string(*auth_opt);
-    } catch (...) {
+    } catch (const std::exception& ex) {
+      Logger::debug("[bind] Invalid auth mode '" + *auth_opt + "': " + ex.what());
       event.reply(dpp::message("Invalid `auth` mode; choose `app` or `pat`.")
                       .set_flags(dpp::m_ephemeral));
       return;
@@ -1126,7 +1135,11 @@ void SyncCoordinator::handle_bind_command(const dpp::slashcommand_t& event) {
         if (installation_id.has_value()) {
           db_.upsert_repo_installation(repo, *installation_id);
         }
+      } catch (const std::exception& ex) {
+        Logger::warn("[bind] Failed looking up GitHub App installation for " + repo + ": " +
+                     ex.what());
       } catch (...) {
+        Logger::warn("[bind] Unknown error looking up GitHub App installation for " + repo);
       }
     }
     if (!installation_id.has_value()) {
@@ -1150,6 +1163,8 @@ void SyncCoordinator::handle_bind_command(const dpp::slashcommand_t& event) {
     pv.prs_channel_id = prs_ch;
     pv.expires_at = current_epoch_seconds() + kVerificationTtlSeconds;
     db_.save_pending_verification(pv);
+  Logger::debug("[link] Issued GitHub OAuth link URL for Discord user " +
+                std::to_string(user_id));
 
     const std::string redirect_uri = config_.public_base_url + "/oauth/callback";
     const std::string auth_url = "https://github.com/login/oauth/authorize?client_id=" +
@@ -1184,6 +1199,8 @@ void SyncCoordinator::handle_bind_command(const dpp::slashcommand_t& event) {
   db_.insert(binding);
 
   const auto rebound = save_bound_routes(guild_id, repo, issues_ch, prs_ch);
+  Logger::info("[bind] Bound " + repo + " (auth=pat, guild=" + std::to_string(guild_id) +
+               ", rebound_routes=" + std::to_string(rebound.size()) + ")");
 
   std::string msg = "Bound `" + repo + "` (PAT mode):";
   if (issues_ch.has_value()) {
@@ -1229,6 +1246,8 @@ std::pair<bool, std::string> SyncCoordinator::handle_oauth_callback(const std::s
     linked.expires_at = (oauth_tok->expires_in > 0) ? (now + oauth_tok->expires_in) : 0;
     linked.updated_at = now;
     db_.upsert_linked_user(linked);
+    Logger::info("[link] Linked Discord user " + std::to_string(pv->discord_user_id) +
+                 " to GitHub @" + *login);
 
     return {true, "Linked your Discord account to GitHub user @" + *login +
                       ". Your issues and comments will now post under your GitHub profile."};
@@ -1254,6 +1273,9 @@ std::pair<bool, std::string> SyncCoordinator::handle_oauth_callback(const std::s
 
   const auto rebound = save_bound_routes(pv->guild_id, pv->repo_full_name, pv->issues_channel_id,
                                          pv->prs_channel_id);
+  Logger::info("[bind] Verified and bound " + pv->repo_full_name + " (auth=app, guild=" +
+               std::to_string(pv->guild_id) + ", rebound_routes=" +
+               std::to_string(rebound.size()) + ")");
 
   std::string done_msg = "Verified and bound " + pv->repo_full_name + " to your Discord server.";
   if (!rebound.empty()) {
@@ -1281,6 +1303,8 @@ void SyncCoordinator::handle_link_command(const dpp::slashcommand_t& event) {
 
   if (action == "unlink") {
     db_.delete_linked_user(user_id);
+    Logger::info("[link] Unlinked GitHub OAuth account for Discord user " +
+                 std::to_string(user_id));
     event.reply(
         dpp::message(
             "Unlinked your GitHub account. Future messages will post via the bot with your Discord name & avatar.")
@@ -1304,6 +1328,8 @@ void SyncCoordinator::handle_link_command(const dpp::slashcommand_t& event) {
   pv.repo_full_name = "";
   pv.expires_at = current_epoch_seconds() + kVerificationTtlSeconds;
   db_.save_pending_verification(pv);
+  Logger::debug("[link] Issued GitHub OAuth link URL for Discord user " +
+                std::to_string(user_id));
 
   const std::string redirect_uri = config_.public_base_url + "/oauth/callback";
   const std::string auth_url = "https://github.com/login/oauth/authorize?client_id=" +
@@ -1495,6 +1521,9 @@ void SyncCoordinator::handle_unbind_command(const dpp::slashcommand_t& event) {
   for (uint64_t fid : affected_forums) {
     reconcile_forum_thread_titles(fid);
   }
+  Logger::info("[unbind] Unbound " + resolved_repo + " (guild=" + std::to_string(guild_id) +
+               ", routes=" + std::to_string(matched_routes.size()) + ", cleanup=" + cleanup +
+               ", affected_threads=" + std::to_string(affected_threads.size()) + ")");
 
   std::ostringstream reply;
   reply << "Unbound `" << resolved_repo << "` (" << matched_routes.size()
@@ -1603,11 +1632,14 @@ void SyncCoordinator::handle_create_command(const dpp::slashcommand_t& event) {
       actual_gh_body = fallback_body;
     }
   } catch (const std::exception& ex) {
+    Logger::error("[create] Exception creating issue in " + repo + ": " + ex.what());
     event.edit_original_response(dpp::message(std::string("Failed to create issue: ") + ex.what()));
     return;
   }
 
   if (!gh_res.http.is_success() || gh_res.issue_number <= 0) {
+    Logger::warn("[create] GitHub issue creation failed in " + repo + ": " +
+                 gh_res.http.error_message);
     event.edit_original_response(
         dpp::message("GitHub issue creation failed: " + gh_res.http.error_message +
                      (gh_res.http.body.empty() ? "" : " — " + gh_res.http.body)));
@@ -1634,6 +1666,8 @@ void SyncCoordinator::handle_create_command(const dpp::slashcommand_t& event) {
                                                      starter_truncated, tag_ids);
   if (!dc_res.ok || dc_res.thread_id == 0) {
     guard.release();
+    Logger::error("[create] Created " + repo + "#" + std::to_string(gh_res.issue_number) +
+                  " on GitHub, but Discord thread creation failed: " + dc_res.error_message);
     event.edit_original_response(
         dpp::message("Created GitHub issue #" + std::to_string(gh_res.issue_number) +
                      ", but creating the Discord thread failed: " + dc_res.error_message));
@@ -1673,6 +1707,9 @@ void SyncCoordinator::handle_create_command(const dpp::slashcommand_t& event) {
   std::string link = gh_res.html_url.empty()
                          ? ("#" + std::to_string(gh_res.issue_number))
                          : ("[#" + std::to_string(gh_res.issue_number) + "](" + gh_res.html_url + ")");
+  Logger::info("[create] Created " + repo + "#" + std::to_string(gh_res.issue_number) +
+               " and thread " + std::to_string(dc_res.thread_id) + " (user=" +
+               std::to_string(user_id) + ", oauth=" + (posted_via_oauth ? "yes" : "no") + ")");
   event.edit_original_response(dpp::message("Created issue " + link + " and thread <#" +
                                             std::to_string(dc_res.thread_id) + ">."));
 }
@@ -1867,6 +1904,10 @@ void SyncCoordinator::handle_mark_command(const dpp::slashcommand_t& event) {
   } else {
     ack += ".";
   }
+  Logger::info("[mark] Marked " + th.repo_full_name + "#" + std::to_string(th.number) +
+               " (thread=" + std::to_string(th.thread_id) + ") as '" + status + "'" +
+               (dup_number.has_value() ? (" duplicate_of=#" + std::to_string(*dup_number)) : "") +
+               " by @" + actor);
   event.edit_original_response(dpp::message(ack));
 }
 
@@ -1957,6 +1998,9 @@ void SyncCoordinator::handle_close_or_reopen_command(const dpp::slashcommand_t& 
     reply_text += " (`" + *reason + "`)";
   }
   reply_text += closing ? " and thread archived." : " and thread reopened.";
+  Logger::info("[command] Queued " + std::string(closing ? "/close" : "/reopen") + " for " +
+               thread_opt->repo_full_name + "#" + std::to_string(thread_opt->number) +
+               " (thread=" + std::to_string(thread_id) + ")");
   event.edit_original_response(dpp::message(reply_text));
 }
 
@@ -2041,6 +2085,7 @@ void SyncCoordinator::handle_import_command(const dpp::slashcommand_t& event) {
   try {
     items = github_client_.list_issues(repo, state, limit, mode, inst_id);
   } catch (const std::exception& ex) {
+    Logger::error("[import] Failed listing issues for " + repo + ": " + ex.what());
     event.edit_original_response(dpp::message(std::string("Import failed: ") + ex.what()));
     return;
   }
@@ -2149,6 +2194,10 @@ void SyncCoordinator::handle_import_command(const dpp::slashcommand_t& event) {
     }
   }
 
+  Logger::info("[import] Queued backfill for " + repo + " (guild=" + std::to_string(guild_id) +
+               ", threads=" + std::to_string(queued_threads) + ", comments=" +
+               std::to_string(queued_comments) + ", skipped=" + std::to_string(skipped_threads) +
+               ")");
   event.edit_original_response(
       dpp::message("Imported `" + repo + "`: queued `" + std::to_string(queued_threads) +
                    "` threads and `" + std::to_string(queued_comments) + "` comments (skipped `" +
@@ -2166,7 +2215,11 @@ bool SyncCoordinator::is_slash_guild_admin(const dpp::slashcommand_t& event) con
     if (resolved.can(dpp::p_administrator) || resolved.can(dpp::p_manage_guild)) {
       return true;
     }
+  } catch (const std::exception& ex) {
+    Logger::debug(std::string("[perms] Resolved permission lookup threw (using guild cache fallback): ") +
+                  ex.what());
   } catch (...) {
+    Logger::debug("[perms] Resolved permission lookup threw unknown error (using guild cache fallback)");
   }
   if (auto* g = dpp::find_guild(event.command.guild_id)) {
     if (g->owner_id == user_sf) {
@@ -2445,6 +2498,9 @@ void SyncCoordinator::handle_ranks_command(const dpp::slashcommand_t& event) {
     rule.deny_mask = masks->second;
     rule.updated_at = current_epoch_seconds();
     db_.upsert_role_permission(rule);
+    Logger::info("[ranks] Applied preset '" + to_lower_ascii(*preset_opt) + "' to role " +
+                 std::to_string(role_id) + " (" + scope_label + ", guild=" +
+                 std::to_string(guild_id) + ")");
 
     std::ostringstream oss;
     oss << "Applied preset `" << to_lower_ascii(*preset_opt) << "` to " << role_disp << " ("
@@ -2490,6 +2546,9 @@ void SyncCoordinator::handle_ranks_command(const dpp::slashcommand_t& event) {
     }
     rule.updated_at = current_epoch_seconds();
     db_.upsert_role_permission(rule);
+    Logger::info("[ranks] Toggled '" + bot_perm_to_string(*perm) + "'=" +
+                 (*allowed_opt ? "ON" : "OFF") + " on role " + std::to_string(role_id) + " (" +
+                 scope_label + ", guild=" + std::to_string(guild_id) + ")");
 
     event.reply(dpp::message("Set `" + bot_perm_to_string(*perm) + "` to **" +
                              (*allowed_opt ? "ON (allowed)" : "OFF (denied)") + "** for " +
@@ -2512,6 +2571,8 @@ void SyncCoordinator::handle_ranks_command(const dpp::slashcommand_t& event) {
     }
     db_.delete_role_permission(guild_id, role_id, stored_repo);
     if (existed) {
+      Logger::info("[ranks] Cleared rule for role " + std::to_string(role_id) + " (" +
+                   scope_label + ", guild=" + std::to_string(guild_id) + ")");
       event.reply(dpp::message("Cleared configured permission rule for " + role_disp + " (" +
                                scope_label + ").")
                       .set_flags(dpp::m_ephemeral));
@@ -2624,6 +2685,9 @@ void SyncCoordinator::on_discord_thread_create(const DiscordThreadEvent& event) 
   }
 
   auto enqueue_reject_and_archive = [&](const std::string& msg) {
+    Logger::info("[discord] Rejecting manual forum post in channel " +
+                 std::to_string(event.forum_channel_id) + " (thread=" +
+                 std::to_string(event.thread_id) + "): " + msg);
     json notice = {
         {"thread_id", event.thread_id},
         {"forum_channel_id", event.forum_channel_id},
@@ -2703,6 +2767,8 @@ void SyncCoordinator::on_discord_thread_create(const DiscordThreadEvent& event) 
   if (event.owner_id != 0 &&
       !member_has_bot_perm_message(event.guild_id, event.owner_id, false, {},
                                    BotPerm::CreateIssues, target_repo)) {
+    Logger::info("[perms] Rejected manual Forum post by user " + std::to_string(event.owner_id) +
+                 " for " + target_repo + " (missing create_issues)");
     enqueue_reject_and_archive("You don't have the `create_issues` permission to open issues for `" +
                                target_repo + "` from Discord. Archiving this thread.");
     return;
@@ -2713,10 +2779,15 @@ void SyncCoordinator::on_discord_thread_create(const DiscordThreadEvent& event) 
       event.guild_id, event.forum_channel_id, event.owner_id, target_repo, issue_title,
       event.applied_tags};
   creating_threads_.insert(event.thread_id);
+  Logger::debug("[discord] Registered pending manual thread create (thread=" +
+                std::to_string(event.thread_id) + ", repo=" + target_repo + ")");
 }
 
 void SyncCoordinator::on_discord_thread_delete(const DiscordThreadDeleteEvent& event) {
-  if (db_.find_thread_by_id(event.thread_id).has_value()) {
+  if (auto existing = db_.find_thread_by_id(event.thread_id)) {
+    Logger::info("[discord] Synced thread deleted on Discord (thread=" +
+                 std::to_string(event.thread_id) + ", repo=" + existing->repo_full_name + "#" +
+                 std::to_string(existing->number) + "); cleaning local mapping");
     db_.delete_thread(event.thread_id);
   }
 }
@@ -2817,6 +2888,8 @@ void SyncCoordinator::on_discord_message_create(const DiscordMessageEvent& event
     };
     outbox_worker_.enqueue(discord_to_github_key(event.channel_id), TargetPlatform::GitHub,
                            OutboxAction::CreateIssue, payload.dump());
+    Logger::info("[sync] Queued Discord -> GitHub issue creation for " + pending->repo_full_name +
+                 " from thread " + std::to_string(event.channel_id));
     return;
   }
 
@@ -2844,6 +2917,9 @@ void SyncCoordinator::on_discord_message_create(const DiscordMessageEvent& event
       thread_opt.has_value() ? thread_opt->repo_full_name : pending_repo;
   if (!member_has_bot_perm_message(msg_guild_id, event.author_id, event.author_has_roles,
                                    event.author_roles, BotPerm::SyncComments, target_repo)) {
+    Logger::debug("[perms] Skipped Discord -> GitHub comment sync for user " +
+                  std::to_string(event.author_id) + " on " + target_repo +
+                  " (sync_comments denied)");
     return;
   }
 
@@ -2880,6 +2956,9 @@ void SyncCoordinator::on_discord_message_create(const DiscordMessageEvent& event
   };
   outbox_worker_.enqueue(discord_to_github_key(event.channel_id), TargetPlatform::GitHub,
                          OutboxAction::CreateComment, payload.dump());
+  Logger::debug("[sync] Queued Discord -> GitHub comment (msg=" +
+                std::to_string(event.message_id) + ", thread=" +
+                std::to_string(event.channel_id) + ", repo=" + target_repo + ")");
 }
 
 void SyncCoordinator::on_discord_message_update(const DiscordMessageEvent& event) {
@@ -2894,6 +2973,8 @@ void SyncCoordinator::on_discord_message_update(const DiscordMessageEvent& event
   if (!thread_opt.has_value() || !is_thread_route_active(*thread_opt)) {
     return;
   }
+  Logger::debug("[sync] Queuing Discord message edit (msg=" + std::to_string(event.message_id) +
+                ", thread=" + std::to_string(thread_opt->thread_id) + ")");
 
   const std::string translated =
       msg_opt->is_starter
@@ -2935,6 +3016,8 @@ void SyncCoordinator::on_discord_message_update(const DiscordMessageEvent& event
     }
     outbox_worker_.enqueue(discord_to_github_key(thread_opt->thread_id), TargetPlatform::GitHub,
                            OutboxAction::EditIssueOrStarter, payload.dump());
+    Logger::debug("[sync] Queued Discord -> GitHub starter body edit for " +
+                  thread_opt->repo_full_name + "#" + std::to_string(thread_opt->number));
   } else if (msg_opt->github_comment_id.has_value()) {
     json payload = {
         {"guild_id", thread_opt->guild_id},
@@ -2947,6 +3030,9 @@ void SyncCoordinator::on_discord_message_update(const DiscordMessageEvent& event
     }
     outbox_worker_.enqueue(discord_to_github_key(thread_opt->thread_id), TargetPlatform::GitHub,
                            OutboxAction::EditComment, payload.dump());
+    Logger::debug("[sync] Queued Discord -> GitHub comment edit (comment=" +
+                  std::to_string(*msg_opt->github_comment_id) + ", repo=" +
+                  thread_opt->repo_full_name + ")");
   }
 }
 
@@ -2972,6 +3058,9 @@ void SyncCoordinator::on_discord_message_delete(const DiscordMessageDeleteEvent&
     }
     outbox_worker_.enqueue(discord_to_github_key(thread_opt->thread_id), TargetPlatform::GitHub,
                            OutboxAction::DeleteComment, payload.dump());
+    Logger::debug("[sync] Queued GitHub comment deletion (comment=" +
+                  std::to_string(*msg_opt->github_comment_id) + ", repo=" +
+                  thread_opt->repo_full_name + ")");
   }
 }
 
@@ -3010,6 +3099,9 @@ void SyncCoordinator::on_discord_thread_update(const DiscordThreadEvent& event) 
     };
     outbox_worker_.enqueue(discord_to_github_key(thread_opt->thread_id), TargetPlatform::GitHub,
                            OutboxAction::SetIssueState, payload.dump());
+    Logger::info("[sync] Queued Discord -> GitHub state change (" +
+                 issue_state_to_string(desired_state) + ") for " + thread_opt->repo_full_name +
+                 "#" + std::to_string(thread_opt->number));
   }
 
   if (lifecycle_tags_to_apply.has_value()) {
@@ -3034,6 +3126,8 @@ void SyncCoordinator::on_discord_thread_update(const DiscordThreadEvent& event) 
     };
     outbox_worker_.enqueue(discord_to_github_key(thread_opt->thread_id), TargetPlatform::GitHub,
                            OutboxAction::EditIssueOrStarter, payload.dump());
+    Logger::debug("[sync] Queued Discord -> GitHub title rename for " +
+                  thread_opt->repo_full_name + "#" + std::to_string(thread_opt->number));
   }
 
   const auto prev_tags = TagSyncMapper::parse_tags_json(thread_opt->applied_tags_json);
@@ -3070,6 +3164,8 @@ void SyncCoordinator::on_discord_thread_update(const DiscordThreadEvent& event) 
       };
       outbox_worker_.enqueue(discord_to_github_key(thread_opt->thread_id), TargetPlatform::GitHub,
                              OutboxAction::SyncLabels, payload.dump());
+      Logger::debug("[sync] Queued Discord -> GitHub label sync for " +
+                    thread_opt->repo_full_name + "#" + std::to_string(thread_opt->number));
     }
   }
 
@@ -3317,12 +3413,23 @@ void SyncCoordinator::handle_issue_opened(const IssueOpenedEvent& ev) {
     });
   }
   const auto routes = db_.find_active_routes(ev.repo_full_name, ev.entity_type);
+  if (routes.empty()) {
+    Logger::debug("[github] Ignored opened " + entity_type_to_string(ev.entity_type) + " " +
+                  ev.repo_full_name + "#" + std::to_string(ev.number) +
+                  " (no active routes bound)");
+    return;
+  }
+  int queued = 0;
   for (const auto& route : routes) {
     if (db_.find_thread_by_issue(ev.repo_full_name, ev.number, route.forum_channel_id).has_value()) {
       continue;
     }
     enqueue_github_to_discord_issue(ev, route);
+    ++queued;
   }
+  Logger::info("[github] Opened " + entity_type_to_string(ev.entity_type) + " " +
+               ev.repo_full_name + "#" + std::to_string(ev.number) + " -> queued " +
+               std::to_string(queued) + " Discord thread(s)");
 }
 
 void SyncCoordinator::handle_issue_edited(const IssueEditedEvent& ev) {
@@ -3566,6 +3673,10 @@ void SyncCoordinator::handle_issue_state_changed(const IssueStateChangedEvent& e
     }
     db_.update(th);
 
+    Logger::info("[github] State changed for " + ev.repo_full_name + "#" +
+                 std::to_string(ev.number) + " -> " +
+                 (merged_pr ? "merged" : (is_duplicate ? "duplicate" : issue_state_to_string(ev.new_state))) +
+                 " (thread=" + std::to_string(th.thread_id) + ")");
     post_github_state_notice(th, ev, canonical_issue_num, is_duplicate, merged_pr, updated_tags);
   }
 }
@@ -3619,6 +3730,8 @@ void SyncCoordinator::handle_issue_labels_changed(const IssueLabelsChangedEvent&
     outbox_worker_.enqueue(github_ordering_key(ev.repo_full_name, ev.number, th.forum_channel_id),
                            TargetPlatform::Discord, OutboxAction::UpdateDiscordThread,
                            payload.dump());
+    Logger::debug("[github] Synced label changes for " + ev.repo_full_name + "#" +
+                  std::to_string(ev.number) + " to thread " + std::to_string(th.thread_id));
   }
 }
 
@@ -3628,6 +3741,9 @@ void SyncCoordinator::handle_issue_deleted(const IssueDeletedEvent& ev) {
     if (!is_thread_route_active(th)) {
       continue;
     }
+    Logger::info("[github] Deleted " + entity_type_to_string(ev.entity_type) + " " +
+                 ev.repo_full_name + "#" + std::to_string(ev.number) +
+                 "; removing Discord thread " + std::to_string(th.thread_id));
     db_.delete_thread(th.thread_id);
     json payload = {
         {"thread_id", th.thread_id},
@@ -3851,10 +3967,15 @@ void SyncCoordinator::handle_comment_created(const CommentCreatedEvent& ev) {
     });
   }
   if (!db_.find_messages_by_github_id(ev.comment_id).empty()) {
+    Logger::debug("[github] Skipping already-synced comment id=" + std::to_string(ev.comment_id) +
+                  " on " + ev.repo_full_name + "#" + std::to_string(ev.number));
     return;
   }
 
   const auto routes = db_.find_active_routes(ev.repo_full_name, ev.entity_type);
+  Logger::debug("[github] Comment created id=" + std::to_string(ev.comment_id) + " on " +
+                ev.repo_full_name + "#" + std::to_string(ev.number) + " (" +
+                std::to_string(routes.size()) + " active route(s))");
   for (const auto& route : routes) {
     enqueue_github_comment_to_route(ev, route);
   }
@@ -3939,6 +4060,10 @@ void SyncCoordinator::handle_comment_deleted(const CommentDeletedEvent& ev) {
 }
 
 void SyncCoordinator::handle_installation(const InstallationEvent& ev) {
+  Logger::info("[github] App installation event (action=" + ev.action + ", installation=" +
+               std::to_string(ev.installation_id) + ", +" +
+               std::to_string(ev.repositories_added.size()) + "/-" +
+               std::to_string(ev.repositories_removed.size()) + " repos)");
   for (const auto& repo : ev.repositories_added) {
     db_.upsert_repo_installation(repo, ev.installation_id);
   }
@@ -3977,12 +4102,16 @@ std::optional<std::string> SyncCoordinator::resolve_linked_user_token(uint64_t d
   }
 
   if (linked_opt->refresh_token.empty() || !config_.has_github_app()) {
+    Logger::warn("[oauth] Cannot refresh expired token for Discord user " +
+                 std::to_string(discord_user_id) + " (missing refresh token or app credentials)");
     return std::nullopt;
   }
 
   auto refreshed = github_client_.refresh_oauth_token(
       config_.github_client_id, config_.github_client_secret, linked_opt->refresh_token);
   if (!refreshed.has_value() || refreshed->access_token.empty()) {
+    Logger::warn("[oauth] Token refresh failed for Discord user " +
+                 std::to_string(discord_user_id) + "; falling back to bot/app auth");
     return std::nullopt;
   }
 
@@ -3991,6 +4120,8 @@ std::optional<std::string> SyncCoordinator::resolve_linked_user_token(uint64_t d
   linked_opt->expires_at = (refreshed->expires_in > 0) ? (now + refreshed->expires_in) : 0;
   linked_opt->updated_at = now;
   db_.upsert_linked_user(*linked_opt);
+  Logger::debug("[oauth] Refreshed linked GitHub token for Discord user " +
+                std::to_string(discord_user_id));
   return linked_opt->access_token;
 }
 
@@ -4674,7 +4805,7 @@ void SyncCoordinator::recovery_loop() {
     try {
       process_pending_reconciles();
     } catch (const std::exception& ex) {
-      std::cerr << "[reconcile] Route re-sync failed: " << ex.what() << std::endl;
+      Logger::error(std::string("[reconcile] Route re-sync failed: ") + ex.what());
     }
 
     if (recovery_stop_) {
@@ -4684,7 +4815,7 @@ void SyncCoordinator::recovery_loop() {
     try {
       recover_github_deltas();
     } catch (const std::exception& ex) {
-      std::cerr << "[recovery] GitHub delta catch-up failed: " << ex.what() << std::endl;
+      Logger::error(std::string("[recovery] GitHub delta catch-up failed: ") + ex.what());
     }
 
     if (recovery_stop_) {
@@ -4694,7 +4825,7 @@ void SyncCoordinator::recovery_loop() {
     try {
       recover_discord_deltas();
     } catch (const std::exception& ex) {
-      std::cerr << "[recovery] Discord delta catch-up failed: " << ex.what() << std::endl;
+      Logger::error(std::string("[recovery] Discord delta catch-up failed: ") + ex.what());
     }
   }
 }
@@ -4740,8 +4871,8 @@ void SyncCoordinator::recover_github_deltas() {
     }
     auto comments_opt = github_client_.list_repo_comments_since(repo, since_iso, mode, inst_id);
     if (!issues_opt.has_value() || !comments_opt.has_value()) {
-      std::cerr << "[recovery] Skipping checkpoint advance for " << repo
-                << " due to GitHub API failure" << std::endl;
+      Logger::warn("[recovery] Skipping checkpoint advance for " + repo +
+                   " due to GitHub API failure");
       continue;
     }
 
@@ -4932,9 +5063,9 @@ void SyncCoordinator::recover_github_deltas() {
 
     db_.upsert_repo_sync_checkpoint(repo, scan_started_at);
     if (queued_issues > 0 || queued_comments > 0) {
-      std::cout << "[recovery] GitHub catch-up for " << repo << ": queued " << queued_issues
-                << " missing issue/PR thread(s), " << queued_comments << " missed comment(s)"
-                << std::endl;
+      Logger::info("[recovery] GitHub catch-up for " + repo + ": queued " +
+                   std::to_string(queued_issues) + " missing issue/PR thread(s), " +
+                   std::to_string(queued_comments) + " missed comment(s)");
     }
   }
 }
@@ -4983,9 +5114,9 @@ void SyncCoordinator::recover_missed_thread_messages(const SyncedThread& th,
     db_.update_thread_last_message(th.thread_id, max_seen_id);
   }
   if (recovered > 0) {
-    std::cout << "[recovery] Discord catch-up for thread " << th.thread_id << " ("
-              << th.repo_full_name << "#" << th.number << "): queued " << recovered
-              << " missed message(s)" << std::endl;
+    Logger::info("[recovery] Discord catch-up for thread " + std::to_string(th.thread_id) +
+                 " (" + th.repo_full_name + "#" + std::to_string(th.number) + "): queued " +
+                 std::to_string(recovered) + " missed message(s)");
   }
 }
 
@@ -5006,8 +5137,8 @@ void SyncCoordinator::process_pending_reconciles() {
     try {
       reconcile_route_from_github(req);
     } catch (const std::exception& ex) {
-      std::cerr << "[reconcile] Failed reconciling " << req.repo_full_name << " in forum "
-                << req.forum_channel_id << ": " << ex.what() << std::endl;
+      Logger::error("[reconcile] Failed reconciling " + req.repo_full_name + " in forum " +
+                    std::to_string(req.forum_channel_id) + ": " + ex.what());
     }
   }
 }
@@ -5028,8 +5159,9 @@ void SyncCoordinator::reconcile_route_from_github(const ReconcileRouteRequest& r
     return;
   }
 
-  std::cout << "[reconcile] Syncing " << threads.size() << " existing thread(s) for "
-            << req.repo_full_name << " in forum " << req.forum_channel_id << std::endl;
+  Logger::info("[reconcile] Syncing " + std::to_string(threads.size()) +
+               " existing thread(s) for " + req.repo_full_name + " in forum " +
+               std::to_string(req.forum_channel_id));
 
   const auto [mode, inst_id] = resolve_repo_auth(req.guild_id, req.repo_full_name);
   const auto forum_tags = discord_adapter_.get_forum_tags(req.forum_channel_id);
@@ -5250,8 +5382,9 @@ void SyncCoordinator::recover_discord_deltas() {
 
     auto tf = discord_adapter_.get_thread(th.thread_id);
     if (tf.not_found) {
-      std::cout << "[recovery] Thread " << th.thread_id << " (" << th.repo_full_name << "#"
-                << th.number << ") was deleted on Discord while offline; cleaning up" << std::endl;
+      Logger::info("[recovery] Thread " + std::to_string(th.thread_id) + " (" +
+                   th.repo_full_name + "#" + std::to_string(th.number) +
+                   ") was deleted on Discord while offline; cleaning up");
       on_discord_thread_delete(
           DiscordThreadDeleteEvent{th.thread_id, th.guild_id, th.forum_channel_id});
       continue;

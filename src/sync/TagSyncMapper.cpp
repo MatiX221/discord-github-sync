@@ -10,6 +10,7 @@
 #include <string_view>
 #include <vector>
 
+#include "logging/Logger.hpp"
 #include "storage/ISyncDatabase.hpp"
 
 namespace syncbot {
@@ -77,7 +78,12 @@ std::vector<uint64_t> TagSyncMapper::github_labels_to_discord_tags(
         tag_id = *created;
         ++forum_tag_count;
         db_.upsert_tag_mapping(forum_channel_id, label, *tag_id);
+        Logger::info("[tags] Created forum tag '" + truncate_tag_name(label) + "' in forum " +
+                     std::to_string(forum_channel_id));
       }
+    } else if (!tag_id.has_value() && create_tag_fn && forum_tag_count >= kMaxForumTags) {
+      Logger::warn("[tags] Forum " + std::to_string(forum_channel_id) +
+                   " reached 20-tag limit; skipping label '" + label + "'");
     }
 
     if (tag_id.has_value() &&

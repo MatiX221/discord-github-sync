@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "auth/IGitHubAuthProvider.hpp"
+#include "logging/Logger.hpp"
 #include "models/RepoBinding.hpp"
 #include "storage/ISyncDatabase.hpp"
 
@@ -32,6 +33,11 @@ namespace {
 
 constexpr int64_t kTokenRefreshMarginSec = 120;
 constexpr int64_t kDefaultTokenTtlSec = 3600;
+
+[[noreturn]] void throw_logged_error(const std::string& msg) {
+  Logger::error("[auth] " + msg);
+  throw std::runtime_error(msg);
+}
 
 int64_t current_epoch_seconds() {
   return std::chrono::duration_cast<std::chrono::seconds>(
@@ -193,7 +199,7 @@ std::optional<int64_t> parse_iso8601_utc(const std::string& iso) {
 std::string read_file_text(const std::filesystem::path& path) {
   std::ifstream in(path, std::ios::binary);
   if (!in) {
-    throw std::runtime_error("Failed to open GitHub App private key file: " + path.string());
+    throw_logged_error("Failed to open GitHub App private key file: " + path.string());
   }
   std::ostringstream ss;
   ss << in.rdbuf();
@@ -233,29 +239,30 @@ GitHubAppAuthProvider::GitHubAppAuthProvider(
       db_(db),
       exchange_post_fn_(std::move(exchange_post_fn)) {
   if (app_id_.empty()) {
-    throw std::runtime_error("GitHub App ID must not be empty");
+    throw_logged_error("GitHub App ID must not be empty");
   }
   if (!exchange_post_fn_) {
-    throw std::runtime_error("GitHubAppAuthProvider requires a valid token exchange HTTP callback");
+    throw_logged_error("GitHubAppAuthProvider requires a valid token exchange HTTP callback");
   }
+  Logger::info("[auth] Initialized GitHub App provider (app_id=" + app_id_ + ")");
 }
 
 std::unique_ptr<EVP_PKEY, GitHubAppAuthProvider::EvpPkeyDeleter>
 GitHubAppAuthProvider::load_private_key_from_pem(const std::string& pem_contents) {
   if (pem_contents.empty()) {
-    throw std::runtime_error("GitHub App PEM private key is empty");
+    throw_logged_error("GitHub App PEM private key is empty");
   }
   std::unique_ptr<BIO, decltype(&BIO_free)> bio(
       BIO_new_mem_buf(pem_contents.data(), static_cast<int>(pem_contents.size())),
       &BIO_free);
   if (!bio) {
-    throw std::runtime_error("Failed to allocate OpenSSL BIO: " + openssl_last_error());
+    throw_logged_error("Failed to allocate OpenSSL BIO: " + openssl_last_error());
   }
 
   std::unique_ptr<EVP_PKEY, EvpPkeyDeleter> pkey(
       PEM_read_bio_PrivateKey(bio.get(), nullptr, nullptr, nullptr));
   if (!pkey) {
-    throw std::runtime_error("Failed to parse RSA private key PEM: " + openssl_last_error());
+    throw_logged_error("Failed to parse RSA private key PEM: " + openssl_last_error());
   }
   return pkey;
 }
@@ -282,37 +289,43 @@ std::string GitHubAppAuthProvider::create_app_jwt(
   std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> md_ctx(
       EVP_MD_CTX_new(), &EVP_MD_CTX_free);
   if (!md_ctx) {
-    throw std::runtime_error("EVP_MD_CTX_new failed: " + openssl_last_error());
+    throw_logged_error("EVP_MD_CTX_new failed: " + openssl_last_error());
   }
 
   if (EVP_DigestSignInit(md_ctx.get(), nullptr, EVP_sha256(), nullptr, private_key_.get()) != 1) {
-    throw std::runtime_error("EVP_DigestSignInit failed: " + openssl_last_error());
+    throw_logged_error("EVP_DigestSignInit failed: " + openssl_last_error());
   }
   if (EVP_DigestSignUpdate(md_ctx.get(), signing_input.data(), signing_input.size()) != 1) {
-    throw std::runtime_error("EVP_DigestSignUpdate failed: " + openssl_last_error());
+    throw_logged_error("EVP_DigestSignUpdate failed: " + openssl_last_error());
   }
 
   std::size_t sig_len = 0;
   if (EVP_DigestSignFinal(md_ctx.get(), nullptr, &sig_len) != 1) {
-    throw std::runtime_error("EVP_DigestSignFinal (length) failed: " + openssl_last_error());
+    throw_logged_error("EVP_DigestSignFinal (length) failed: " + openssl_last_error());
   }
 
   std::vector<unsigned char> signature(sig_len);
   if (EVP_DigestSignFinal(md_ctx.get(), signature.data(), &sig_len) != 1) {
-    throw std::runtime_error("EVP_DigestSignFinal failed: " + openssl_last_error());
+    throw_logged_error("EVP_DigestSignFinal failed: " + openssl_last_error());
   }
   signature.resize(sig_len);
+  Logger::debug("[auth] Generated GitHub App JWT (app_id=" + app_id_ + ")");
 
   return signing_input + "." + base64url_encode(signature.data(), signature.size());
 }
 
 void GitHubAppAuthProvider::invalidate_installation_token(int64_t installation_id) {
   std::lock_guard<std::mutex> lock(cache_mtx_);
-  installation_tokens_.erase(installation_id);
+  if (installation_tokens_.erase(installation_id) > 0) {
+    Logger::warn("[auth] Invalidated cached installation token (installation=" +
+                 std::to_string(installation_id) + ")");
+  }
 }
 
 std::string GitHubAppAuthProvider::fetch_installation_token(int64_t installation_id,
                                                             int64_t& out_expires_at) {
+  Logger::debug("[auth] Exchanging App JWT for installation token (installation=" +
+                std::to_string(installation_id) + ")");
   const std::string jwt = create_app_jwt();
   const std::string url =
       "https://api.github.com/app/installations/" + std::to_string(installation_id) +
@@ -320,12 +333,16 @@ std::string GitHubAppAuthProvider::fetch_installation_token(int64_t installation
 
   auto [status, body] = exchange_post_fn_(url, jwt, "{}");
   if (status < 200 || status >= 300) {
+    Logger::error("[auth] Installation token exchange failed (installation=" +
+                  std::to_string(installation_id) + ", HTTP " + std::to_string(status) + ")");
     throw std::runtime_error("GitHub installation token exchange failed (HTTP " +
                              std::to_string(status) + "): " + body);
   }
 
   auto token = extract_json_string_field(body, "token");
   if (!token.has_value() || token->empty()) {
+    Logger::error("[auth] Installation token response missing 'token' (installation=" +
+                  std::to_string(installation_id) + ")");
     throw std::runtime_error("GitHub installation token response missing 'token' field");
   }
 
@@ -344,7 +361,7 @@ AuthHeaderResult GitHubAppAuthProvider::get_auth_header(
     std::optional<AuthMode> preferred_mode,
     std::optional<int64_t> installation_id) {
   if (preferred_mode.has_value() && *preferred_mode != AuthMode::GitHubApp) {
-    throw std::runtime_error("GitHubAppAuthProvider does not support PAT authentication");
+    throw_logged_error("GitHubAppAuthProvider does not support PAT authentication");
   }
 
   std::optional<int64_t> resolved_id = installation_id;
@@ -352,8 +369,8 @@ AuthHeaderResult GitHubAppAuthProvider::get_auth_header(
     resolved_id = db_.find_installation_id(repo_full_name);
   }
   if (!resolved_id.has_value()) {
-    throw std::runtime_error("No GitHub App installation ID found for repository: " +
-                             repo_full_name);
+    throw_logged_error("No GitHub App installation ID found for repository: " +
+                       repo_full_name);
   }
 
   const int64_t now = current_epoch_seconds();
@@ -362,6 +379,8 @@ AuthHeaderResult GitHubAppAuthProvider::get_auth_header(
     auto it = installation_tokens_.find(*resolved_id);
     if (it != installation_tokens_.end() &&
         it->second.expires_at_epoch - kTokenRefreshMarginSec > now) {
+      Logger::debug("[auth] Using cached installation token (installation=" +
+                    std::to_string(*resolved_id) + ", repo=" + repo_full_name + ")");
       return AuthHeaderResult{"Bearer " + it->second.token, AuthMode::GitHubApp};
     }
   }
@@ -373,6 +392,8 @@ AuthHeaderResult GitHubAppAuthProvider::get_auth_header(
     std::lock_guard<std::mutex> lock(cache_mtx_);
     installation_tokens_[*resolved_id] = CachedToken{fresh_token, expires_at};
   }
+  Logger::debug("[auth] Cached refreshed installation token (installation=" +
+                std::to_string(*resolved_id) + ", repo=" + repo_full_name + ")");
   return AuthHeaderResult{"Bearer " + fresh_token, AuthMode::GitHubApp};
 }
 

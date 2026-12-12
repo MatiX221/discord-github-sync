@@ -11,6 +11,7 @@
 #include <thread>
 #include <utility>
 
+#include "logging/Logger.hpp"
 #include "models/OutboxJob.hpp"
 #include "storage/ISyncDatabase.hpp"
 
@@ -38,6 +39,7 @@ OutboxWorker::OutboxWorker(ISyncDatabase& db,
       max_retries_(std::max(1, max_retries)),
       poll_interval_ms_(std::max(25, poll_interval_ms)) {
   if (!executor_) {
+    Logger::error("[outbox] OutboxWorker requires a valid executor callback");
     throw std::runtime_error("OutboxWorker requires a valid executor callback");
   }
 }
@@ -91,6 +93,9 @@ int64_t OutboxWorker::enqueue(const std::string& ordering_key,
   job.created_at = current_epoch_seconds();
 
   const int64_t id = db_.insert(job);
+  Logger::debug("[outbox] Enqueued job #" + std::to_string(id) + " (" +
+                outbox_action_to_string(action) + " -> " +
+                target_platform_to_string(platform) + ", key=" + ordering_key + ")");
   notify();
   return id;
 }
@@ -117,8 +122,8 @@ void OutboxWorker::run_loop() {
         did_work = true;
         process_job(*job);
       }
-    } catch (const std::exception&) {
-      // Sleep briefly on transient DB/loop errors before retrying
+    } catch (const std::exception& ex) {
+      Logger::warn(std::string("[outbox] transient worker loop error: ") + ex.what());
     }
 
     if (!running_.load()) {
@@ -145,25 +150,29 @@ void OutboxWorker::process_job(const OutboxJob& job) {
 
   switch (result.outcome) {
     case JobExecutionResult::Outcome::Succeeded:
+      Logger::debug("[outbox] job #" + std::to_string(job.id) + " (" +
+                    outbox_action_to_string(job.action) + " -> " +
+                    target_platform_to_string(job.platform) + ") succeeded");
       db_.complete_job(job.id);
       break;
     case JobExecutionResult::Outcome::RetryableFailure: {
       const int next_attempts = job.attempts + 1;
       const int64_t delay = compute_backoff_seconds(next_attempts, result.retry_after_seconds);
-      std::cerr << "[outbox] job #" << job.id << " (" << outbox_action_to_string(job.action)
-                << " -> " << target_platform_to_string(job.platform)
-                << ", key=" << job.ordering_key << ") attempt " << next_attempts << "/"
-                << max_retries_ << " failed (retry in " << delay << "s): "
-                << result.error_message << std::endl;
+      Logger::warn("[outbox] job #" + std::to_string(job.id) + " (" +
+                   outbox_action_to_string(job.action) + " -> " +
+                   target_platform_to_string(job.platform) + ", key=" + job.ordering_key +
+                   ") attempt " + std::to_string(next_attempts) + "/" +
+                   std::to_string(max_retries_) + " failed (retry in " + std::to_string(delay) +
+                   "s): " + result.error_message);
       db_.update_job_retry(job.id, next_attempts, current_epoch_seconds() + delay,
                            result.error_message);
       break;
     }
     case JobExecutionResult::Outcome::PermanentFailure:
-      std::cerr << "[outbox] job #" << job.id << " (" << outbox_action_to_string(job.action)
-                << " -> " << target_platform_to_string(job.platform)
-                << ", key=" << job.ordering_key << ") permanently halted: "
-                << result.error_message << std::endl;
+      Logger::error("[outbox] job #" + std::to_string(job.id) + " (" +
+                    outbox_action_to_string(job.action) + " -> " +
+                    target_platform_to_string(job.platform) + ", key=" + job.ordering_key +
+                    ") permanently halted: " + result.error_message);
       db_.update_job_retry(job.id, max_retries_, current_epoch_seconds(),
                            result.error_message);
       break;

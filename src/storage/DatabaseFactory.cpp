@@ -8,6 +8,7 @@
 #include <string_view>
 
 #include "config/AppConfig.hpp"
+#include "logging/Logger.hpp"
 #include "storage/ISyncDatabase.hpp"
 #include "storage/MongoSyncDatabase.hpp"
 #include "storage/MySqlSyncDatabase.hpp"
@@ -60,6 +61,7 @@ std::unique_ptr<ISyncDatabase> DatabaseFactory::create(const AppConfig& config) 
   if (driver.empty() || driver == "auto") {
     driver = infer_driver_from_uri(config.db_uri);
   }
+  Logger::info("[db] Initializing storage backend (driver=" + driver + ")");
 
   std::unique_ptr<ISyncDatabase> db;
   if (driver == "sqlite" || driver == "sqlite3") {
@@ -75,6 +77,7 @@ std::unique_ptr<ISyncDatabase> DatabaseFactory::create(const AppConfig& config) 
   }
 
   db->initialize();
+  Logger::info("[db] Storage backend ready (driver=" + driver + ")");
   return db;
 }
 

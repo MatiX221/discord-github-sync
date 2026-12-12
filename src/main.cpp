@@ -19,6 +19,7 @@
 #include "auth/PatAuthProvider.hpp"
 #include "config/AppConfig.hpp"
 #include "config/ConfigLoader.hpp"
+#include "logging/Logger.hpp"
 #include "models/OutboxJob.hpp"
 #include "models/SyncedTypes.hpp"
 #include "storage/DatabaseFactory.hpp"
@@ -38,22 +39,36 @@ void signal_handler(int /*signum*/) {
 }  // namespace
 
 int main() {
-  std::cout << std::unitbuf;
-  std::cerr << std::unitbuf;
   std::signal(SIGINT, signal_handler);
   std::signal(SIGTERM, signal_handler);
 
+  bool logger_initialized = false;
   try {
     const syncbot::AppConfig config = syncbot::ConfigLoader::load();
+    const std::size_t max_log_bytes =
+        static_cast<std::size_t>(config.log_max_size_mb) * 1024ULL * 1024ULL;
+    syncbot::Logger::init(config.log_level, config.log_file, max_log_bytes);
+    logger_initialized = true;
+
+    syncbot::Logger::info(std::string("Logging initialized (level=") +
+                          syncbot::log_level_to_string(config.log_level) + ", file=" +
+                          (config.log_file.has_value() ? config.log_file->string() : "disabled") +
+                          ")");
+
     auto db = syncbot::DatabaseFactory::create(config);
 
     dpp::cluster cluster(config.discord_token,
                          dpp::i_default_intents | dpp::i_message_content | dpp::i_guilds);
     cluster.on_log([](const dpp::log_t& log) {
-      if (log.severity >= dpp::ll_info) {
-        std::cout << "[" << dpp::utility::current_date_time() << "] ["
-                  << dpp::utility::loglevel(log.severity) << "] " << log.message << std::endl;
+      syncbot::LogLevel mapped = syncbot::LogLevel::Info;
+      if (log.severity <= dpp::ll_debug) {
+        mapped = syncbot::LogLevel::Debug;
+      } else if (log.severity == dpp::ll_warning) {
+        mapped = syncbot::LogLevel::Warn;
+      } else if (log.severity >= dpp::ll_error) {
+        mapped = syncbot::LogLevel::Error;
       }
+      syncbot::Logger::log(mapped, "[dpp] " + log.message);
     });
 
     std::unique_ptr<syncbot::PatAuthProvider> pat_provider;
@@ -110,22 +125,28 @@ int main() {
     coordinator.start_recovery();
     cluster.start(dpp::st_return);
 
-    std::cout << "discord-github-sync listening on " << config.webhook_host << ":" << config.port
-              << std::endl;
+    syncbot::Logger::info("discord-github-sync listening on " + config.webhook_host + ":" +
+                          std::to_string(config.port));
 
     while (!g_shutdown_requested.load()) {
       std::this_thread::sleep_for(std::chrono::milliseconds(250));
     }
 
-    std::cout << "Shutting down gracefully..." << std::endl;
+    syncbot::Logger::info("Shutting down gracefully...");
     coordinator.stop_recovery();
     webhook_server.stop();
     outbox_worker.stop();
     cluster.shutdown();
     db->shutdown();
+    syncbot::Logger::shutdown();
     return EXIT_SUCCESS;
   } catch (const std::exception& ex) {
-    std::cerr << "Fatal startup error: " << ex.what() << std::endl;
+    if (logger_initialized) {
+      syncbot::Logger::error(std::string("Fatal startup error: ") + ex.what());
+      syncbot::Logger::shutdown();
+    } else {
+      std::cerr << "Fatal startup error: " << ex.what() << std::endl;
+    }
     return EXIT_FAILURE;
   }
 }

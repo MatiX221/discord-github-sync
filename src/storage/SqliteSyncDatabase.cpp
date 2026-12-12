@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "logging/Logger.hpp"
 #include "models/ChannelRoute.hpp"
 #include "models/OutboxJob.hpp"
 #include "models/RepoBinding.hpp"
@@ -22,11 +23,16 @@ namespace syncbot {
 
 namespace {
 
+[[noreturn]] void throw_sqlite_error(const std::string& msg) {
+  Logger::error("[sqlite] " + msg);
+  throw std::runtime_error(msg);
+}
+
 class Statement {
 public:
   Statement(sqlite3* db, const char* sql) : db_(db) {
     if (sqlite3_prepare_v2(db_, sql, -1, &stmt_, nullptr) != SQLITE_OK) {
-      throw std::runtime_error(std::string("SQLite prepare failed: ") + sqlite3_errmsg(db_));
+      throw_sqlite_error(std::string("SQLite prepare failed: ") + sqlite3_errmsg(db_));
     }
   }
 
@@ -42,13 +48,13 @@ public:
   void bind_text(int idx, const std::string& val) {
     if (sqlite3_bind_text(stmt_, idx, val.c_str(), static_cast<int>(val.size()), SQLITE_TRANSIENT) !=
         SQLITE_OK) {
-      throw std::runtime_error(std::string("SQLite bind_text failed: ") + sqlite3_errmsg(db_));
+      throw_sqlite_error(std::string("SQLite bind_text failed: ") + sqlite3_errmsg(db_));
     }
   }
 
   void bind_int64(int idx, int64_t val) {
     if (sqlite3_bind_int64(stmt_, idx, val) != SQLITE_OK) {
-      throw std::runtime_error(std::string("SQLite bind_int64 failed: ") + sqlite3_errmsg(db_));
+      throw_sqlite_error(std::string("SQLite bind_int64 failed: ") + sqlite3_errmsg(db_));
     }
   }
 
@@ -58,13 +64,13 @@ public:
 
   void bind_int(int idx, int val) {
     if (sqlite3_bind_int(stmt_, idx, val) != SQLITE_OK) {
-      throw std::runtime_error(std::string("SQLite bind_int failed: ") + sqlite3_errmsg(db_));
+      throw_sqlite_error(std::string("SQLite bind_int failed: ") + sqlite3_errmsg(db_));
     }
   }
 
   void bind_null(int idx) {
     if (sqlite3_bind_null(stmt_, idx) != SQLITE_OK) {
-      throw std::runtime_error(std::string("SQLite bind_null failed: ") + sqlite3_errmsg(db_));
+      throw_sqlite_error(std::string("SQLite bind_null failed: ") + sqlite3_errmsg(db_));
     }
   }
 
@@ -76,12 +82,12 @@ public:
     if (rc == SQLITE_DONE) {
       return false;
     }
-    throw std::runtime_error(std::string("SQLite step failed: ") + sqlite3_errmsg(db_));
+    throw_sqlite_error(std::string("SQLite step failed: ") + sqlite3_errmsg(db_));
   }
 
   void step_done() {
     if (step_row()) {
-      throw std::runtime_error("Unexpected row returned by non-query statement");
+      throw_sqlite_error("Unexpected row returned by non-query statement");
     }
   }
 
@@ -184,7 +190,7 @@ void ensure_column_exists(sqlite3* db,
   if (sqlite3_exec(db, alter_sql, nullptr, nullptr, &err_msg) != SQLITE_OK) {
     std::string msg = err_msg ? err_msg : "unknown SQLite error";
     sqlite3_free(err_msg);
-    throw std::runtime_error("SQLite alter failed: " + msg);
+    throw_sqlite_error("SQLite alter failed: " + msg);
   }
 }
 
@@ -202,6 +208,7 @@ void SqliteSyncDatabase::exec_sql(const char* sql) {
   if (rc != SQLITE_OK) {
     std::string msg = err_msg ? err_msg : "unknown SQLite error";
     sqlite3_free(err_msg);
+    Logger::error("[sqlite] Query failed: " + msg);
     throw std::runtime_error("SQLite exec failed: " + msg);
   }
 }
@@ -227,8 +234,9 @@ void SqliteSyncDatabase::initialize() {
       sqlite3_close(db_);
       db_ = nullptr;
     }
-    throw std::runtime_error("Failed to open SQLite database at " + db_path_ + ": " + msg);
+    throw_sqlite_error("Failed to open SQLite database at " + db_path_ + ": " + msg);
   }
+  Logger::info("[sqlite] Opened database at '" + db_path_ + "'");
 
   exec_sql("PRAGMA journal_mode=WAL;");
   exec_sql("PRAGMA synchronous=NORMAL;");
@@ -387,11 +395,13 @@ void SqliteSyncDatabase::initialize() {
   ensure_column_exists(
       db_, "pending_verifications", "purpose",
       "ALTER TABLE pending_verifications ADD COLUMN purpose TEXT NOT NULL DEFAULT 'bind';");
+  Logger::info("[sqlite] Schema verified");
 }
 
 void SqliteSyncDatabase::shutdown() {
   std::lock_guard<std::mutex> lock(mtx_);
   if (db_ != nullptr) {
+    Logger::debug("[sqlite] Checkpointing WAL and closing database");
     sqlite3_wal_checkpoint_v2(db_, nullptr, SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr);
     sqlite3_close(db_);
     db_ = nullptr;
@@ -426,6 +436,9 @@ void SqliteSyncDatabase::insert(const RepoBinding& binding) {
   st.bind_int64(6, created);
   st.bind_int64(7, updated);
   st.step_done();
+  Logger::debug("[sqlite] Upserted repo binding: " + binding.repo_full_name +
+                " (guild=" + std::to_string(binding.guild_id) + ", auth=" +
+                auth_mode_to_string(binding.auth_mode) + ")");
 }
 
 void SqliteSyncDatabase::insert(const ChannelRoute& route) {
@@ -1096,7 +1109,13 @@ std::optional<PendingVerification> SqliteSyncDatabase::consume_pending_verificat
 
     exec_sql("COMMIT;");
     return found;
+  } catch (const std::exception& ex) {
+    Logger::error(std::string("[sqlite] consume_pending_verification failed; rolling back: ") +
+                  ex.what());
+    sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+    throw;
   } catch (...) {
+    Logger::error("[sqlite] consume_pending_verification failed with unknown error; rolling back");
     sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
     throw;
   }
@@ -1170,7 +1189,16 @@ void SqliteSyncDatabase::delete_thread(uint64_t thread_id) {
       del_th.step_done();
     }
     exec_sql("COMMIT;");
+    Logger::debug("[sqlite] Deleted synced thread and messages (thread=" +
+                  std::to_string(thread_id) + ")");
+  } catch (const std::exception& ex) {
+    Logger::error("[sqlite] delete_thread failed for thread=" + std::to_string(thread_id) +
+                  "; rolling back: " + ex.what());
+    sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+    throw;
   } catch (...) {
+    Logger::error("[sqlite] delete_thread failed for thread=" + std::to_string(thread_id) +
+                  " with unknown error; rolling back");
     sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
     throw;
   }
@@ -1205,6 +1233,8 @@ void SqliteSyncDatabase::delete_route(uint64_t guild_id,
     st.bind_text(2, repo_full_name);
     st.step_done();
   }
+  Logger::debug("[sqlite] Deleted channel route(s) for " + repo_full_name +
+                " (guild=" + std::to_string(guild_id) + ")");
 }
 
 void SqliteSyncDatabase::delete_binding_if_unused(uint64_t guild_id,
@@ -1226,6 +1256,8 @@ void SqliteSyncDatabase::delete_binding_if_unused(uint64_t guild_id,
     del.bind_uint64(1, guild_id);
     del.bind_text(2, repo_full_name);
     del.step_done();
+    Logger::debug("[sqlite] Removed unused repo binding: " + repo_full_name +
+                  " (guild=" + std::to_string(guild_id) + ")");
   }
 }
 

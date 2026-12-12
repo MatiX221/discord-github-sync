@@ -14,10 +14,16 @@
 #include <string_view>
 #include <vector>
 
+#include "logging/Logger.hpp"
 #include "models/EnumCodec.hpp"
 
 namespace syncbot {
 namespace {
+
+[[noreturn]] void throw_mongo_error(const std::string& msg) {
+  Logger::error("[mongo] " + msg);
+  throw std::runtime_error(msg);
+}
 
 void ensure_mongoc_initialized() {
   static std::once_flag flag;
@@ -222,14 +228,14 @@ MongoConnectionConfig parse_mongo_uri(const std::string& uri) {
   ensure_mongoc_initialized();
 
   if (!starts_with_icase(uri, "mongodb://") && !starts_with_icase(uri, "mongodb+srv://")) {
-    throw std::runtime_error(
+    throw_mongo_error(
         "Invalid MongoDB URI scheme (expected mongodb:// or mongodb+srv://)");
   }
 
   bson_error_t err{};
   UriPtr parsed(mongoc_uri_new_with_error(uri.c_str(), &err), &mongoc_uri_destroy);
   if (!parsed) {
-    throw std::runtime_error(std::string("Invalid MongoDB URI: ") + err.message);
+    throw_mongo_error(std::string("Invalid MongoDB URI: ") + err.message);
   }
 
   MongoConnectionConfig cfg;
@@ -248,7 +254,7 @@ MongoSyncDatabase::~MongoSyncDatabase() {
 
 void MongoSyncDatabase::ensure_ready() {
   if (!impl_ || !impl_->initialized || !impl_->client) {
-    throw std::runtime_error("MongoDB database is not initialized");
+    throw_mongo_error("MongoDB database is not initialized");
   }
 }
 
@@ -328,7 +334,7 @@ void MongoSyncDatabase::create_indexes_locked() {
     bson_error_t err{};
     if (!mongoc_client_command_simple(impl_->client.get(), config_.database.c_str(), cmd.get(),
                                       nullptr, &reply.doc, &err)) {
-      throw std::runtime_error(std::string("MongoDB createIndexes failed on ") + spec.collection +
+      throw_mongo_error(std::string("MongoDB createIndexes failed on ") + spec.collection +
                                " (" + spec.name + "): " + err.message);
     }
   }
@@ -344,7 +350,7 @@ void MongoSyncDatabase::initialize() {
   bson_error_t err{};
   UriPtr parsed(mongoc_uri_new_with_error(config_.uri.c_str(), &err), &mongoc_uri_destroy);
   if (!parsed) {
-    throw std::runtime_error(std::string("Invalid MongoDB URI: ") + err.message);
+    throw_mongo_error(std::string("Invalid MongoDB URI: ") + err.message);
   }
   if (!mongoc_uri_has_option(parsed.get(), MONGOC_URI_SERVERSELECTIONTIMEOUTMS)) {
     mongoc_uri_set_option_as_int32(parsed.get(), MONGOC_URI_SERVERSELECTIONTIMEOUTMS, 5000);
@@ -356,24 +362,28 @@ void MongoSyncDatabase::initialize() {
   ClientPtr client(mongoc_client_new_from_uri_with_error(parsed.get(), &err),
                    &mongoc_client_destroy);
   if (!client) {
-    throw std::runtime_error(std::string("Failed to create MongoDB client: ") + err.message);
+    throw_mongo_error(std::string("Failed to create MongoDB client: ") + err.message);
   }
 
   BsonPtr ping(BCON_NEW("ping", BCON_INT32(1)), &bson_destroy);
   ScopedBson reply;
   if (!mongoc_client_command_simple(client.get(), "admin", ping.get(), nullptr, &reply.doc,
                                     &err)) {
-    throw std::runtime_error(std::string("Failed to connect to MongoDB: ") + err.message);
+    throw_mongo_error(std::string("Failed to connect to MongoDB: ") + err.message);
   }
 
   impl_->client = std::move(client);
   create_indexes_locked();
   impl_->initialized = true;
+  Logger::info("[mongo] Connected to MongoDB (database=" + config_.database + ")");
 }
 
 void MongoSyncDatabase::shutdown() {
   std::lock_guard<std::mutex> lock(mtx_);
   if (impl_) {
+    if (impl_->client) {
+      Logger::debug("[mongo] Closing MongoDB client");
+    }
     impl_->client.reset();
     impl_->initialized = false;
   }
@@ -396,14 +406,14 @@ int64_t MongoSyncDatabase::next_outbox_id_locked() {
   bson_error_t err{};
   if (!mongoc_collection_find_and_modify_with_opts(coll.get(), query.get(), opts.get(),
                                                    &reply.doc, &err)) {
-    throw std::runtime_error(std::string("MongoDB sequence generation failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB sequence generation failed: ") + err.message);
   }
 
   bson_iter_t it;
   bson_iter_t seq_it;
   if (!bson_iter_init_find(&it, &reply.doc, "value") || !BSON_ITER_HOLDS_DOCUMENT(&it) ||
       !bson_iter_recurse(&it, &seq_it) || !bson_iter_find(&seq_it, "seq")) {
-    throw std::runtime_error("MongoDB sequence generation returned unexpected counter payload");
+    throw_mongo_error("MongoDB sequence generation returned unexpected counter payload");
   }
   return bson_iter_as_int64(&seq_it);
 }
@@ -444,7 +454,7 @@ void MongoSyncDatabase::insert(const RepoBinding& binding) {
   bson_error_t err{};
   if (!mongoc_collection_update_one(coll.get(), filter.get(), update.get(), opts.get(), &reply.doc,
                                     &err)) {
-    throw std::runtime_error(std::string("MongoDB upsert repo_bindings failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB upsert repo_bindings failed: ") + err.message);
   }
 }
 
@@ -471,7 +481,7 @@ void MongoSyncDatabase::insert(const ChannelRoute& route) {
   bson_error_t err{};
   if (!mongoc_collection_update_one(coll.get(), filter.get(), update.get(), opts.get(), &reply.doc,
                                     &err)) {
-    throw std::runtime_error(std::string("MongoDB upsert channel_routes failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB upsert channel_routes failed: ") + err.message);
   }
 }
 
@@ -532,7 +542,7 @@ void MongoSyncDatabase::insert(const SyncedThread& thread) {
   bson_error_t err{};
   if (!mongoc_collection_update_one(coll.get(), filter.get(), update.get(), opts.get(), &reply.doc,
                                     &err)) {
-    throw std::runtime_error(std::string("MongoDB upsert synced_threads failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB upsert synced_threads failed: ") + err.message);
   }
 }
 
@@ -575,7 +585,7 @@ void MongoSyncDatabase::insert(const SyncedMessage& message) {
   bson_error_t err{};
   if (!mongoc_collection_update_one(coll.get(), filter.get(), update.get(), opts.get(), &reply.doc,
                                     &err)) {
-    throw std::runtime_error(std::string("MongoDB upsert synced_messages failed: ") +
+    throw_mongo_error(std::string("MongoDB upsert synced_messages failed: ") +
                              err.message);
   }
 }
@@ -603,7 +613,7 @@ void MongoSyncDatabase::insert(const ForumWebhook& webhook) {
   bson_error_t err{};
   if (!mongoc_collection_update_one(coll.get(), filter.get(), update.get(), opts.get(), &reply.doc,
                                     &err)) {
-    throw std::runtime_error(std::string("MongoDB upsert forum_webhooks failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB upsert forum_webhooks failed: ") + err.message);
   }
 }
 
@@ -627,7 +637,7 @@ int64_t MongoSyncDatabase::insert(const OutboxJob& job) {
   ScopedBson reply;
   bson_error_t err{};
   if (!mongoc_collection_insert_one(coll.get(), doc.get(), nullptr, &reply.doc, &err)) {
-    throw std::runtime_error(std::string("MongoDB insert outbox_jobs failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB insert outbox_jobs failed: ") + err.message);
   }
   return new_id;
 }
@@ -658,7 +668,7 @@ void MongoSyncDatabase::update(const SyncedThread& thread) {
   bson_error_t err{};
   if (!mongoc_collection_update_one(coll.get(), filter.get(), update.get(), nullptr, &reply.doc,
                                     &err)) {
-    throw std::runtime_error(std::string("MongoDB update synced_threads failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB update synced_threads failed: ") + err.message);
   }
 }
 
@@ -693,7 +703,7 @@ void MongoSyncDatabase::update(const SyncedMessage& message) {
   bson_error_t err{};
   if (!mongoc_collection_update_one(coll.get(), filter.get(), update.get(), nullptr, &reply.doc,
                                     &err)) {
-    throw std::runtime_error(std::string("MongoDB update synced_messages failed: ") +
+    throw_mongo_error(std::string("MongoDB update synced_messages failed: ") +
                              err.message);
   }
 }
@@ -719,7 +729,7 @@ void MongoSyncDatabase::update_job_retry(int64_t job_id,
   bson_error_t err{};
   if (!mongoc_collection_update_one(coll.get(), filter.get(), update.get(), nullptr, &reply.doc,
                                     &err)) {
-    throw std::runtime_error(std::string("MongoDB update outbox_jobs failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB update outbox_jobs failed: ") + err.message);
   }
 }
 
@@ -740,7 +750,7 @@ void MongoSyncDatabase::upsert_repo_installation(const std::string& repo_full_na
   bson_error_t err{};
   if (!mongoc_collection_update_one(coll.get(), filter.get(), update.get(), opts.get(), &reply.doc,
                                     &err)) {
-    throw std::runtime_error(std::string("MongoDB upsert repo_installations failed: ") +
+    throw_mongo_error(std::string("MongoDB upsert repo_installations failed: ") +
                              err.message);
   }
 }
@@ -754,7 +764,7 @@ void MongoSyncDatabase::remove_repo_installation(const std::string& repo_full_na
   ScopedBson reply;
   bson_error_t err{};
   if (!mongoc_collection_delete_many(coll.get(), filter.get(), nullptr, &reply.doc, &err)) {
-    throw std::runtime_error(std::string("MongoDB delete repo_installations failed: ") +
+    throw_mongo_error(std::string("MongoDB delete repo_installations failed: ") +
                              err.message);
   }
 }
@@ -774,7 +784,7 @@ std::optional<int64_t> MongoSyncDatabase::find_installation_id(
   }
   bson_error_t err{};
   if (mongoc_cursor_error(cur.get(), &err)) {
-    throw std::runtime_error(std::string("MongoDB find repo_installations failed: ") +
+    throw_mongo_error(std::string("MongoDB find repo_installations failed: ") +
                              err.message);
   }
   return std::nullopt;
@@ -797,7 +807,7 @@ std::optional<RepoBinding> MongoSyncDatabase::find_binding(uint64_t guild_id,
   }
   bson_error_t err{};
   if (mongoc_cursor_error(cur.get(), &err)) {
-    throw std::runtime_error(std::string("MongoDB find repo_bindings failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB find repo_bindings failed: ") + err.message);
   }
   return std::nullopt;
 }
@@ -818,7 +828,7 @@ std::vector<RepoBinding> MongoSyncDatabase::find_bindings_by_guild(uint64_t guil
   }
   bson_error_t err{};
   if (mongoc_cursor_error(cur.get(), &err)) {
-    throw std::runtime_error(std::string("MongoDB find bindings_by_guild failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB find bindings_by_guild failed: ") + err.message);
   }
   return out;
 }
@@ -839,7 +849,7 @@ std::vector<RepoBinding> MongoSyncDatabase::find_bindings_by_repo(
   }
   bson_error_t err{};
   if (mongoc_cursor_error(cur.get(), &err)) {
-    throw std::runtime_error(std::string("MongoDB find bindings_by_repo failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB find bindings_by_repo failed: ") + err.message);
   }
   return out;
 }
@@ -860,7 +870,7 @@ std::vector<std::string> MongoSyncDatabase::list_bound_repos() {
   }
   bson_error_t err{};
   if (mongoc_cursor_error(cur.get(), &err)) {
-    throw std::runtime_error(std::string("MongoDB list_bound_repos failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB list_bound_repos failed: ") + err.message);
   }
   return std::vector<std::string>(unique_repos.begin(), unique_repos.end());
 }
@@ -881,7 +891,7 @@ std::vector<uint64_t> MongoSyncDatabase::list_bound_guilds() {
   }
   bson_error_t err{};
   if (mongoc_cursor_error(cur.get(), &err)) {
-    throw std::runtime_error(std::string("MongoDB list_bound_guilds failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB list_bound_guilds failed: ") + err.message);
   }
   return std::vector<uint64_t>(unique_guilds.begin(), unique_guilds.end());
 }
@@ -905,7 +915,7 @@ std::vector<ChannelRoute> MongoSyncDatabase::find_active_routes(const std::strin
   }
   bson_error_t err{};
   if (mongoc_cursor_error(cur.get(), &err)) {
-    throw std::runtime_error(std::string("MongoDB find_active_routes failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB find_active_routes failed: ") + err.message);
   }
   return out;
 }
@@ -927,7 +937,7 @@ std::vector<ChannelRoute> MongoSyncDatabase::find_routes_by_forum(uint64_t forum
   }
   bson_error_t err{};
   if (mongoc_cursor_error(cur.get(), &err)) {
-    throw std::runtime_error(std::string("MongoDB find_routes_by_forum failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB find_routes_by_forum failed: ") + err.message);
   }
   return out;
 }
@@ -950,7 +960,7 @@ std::vector<ChannelRoute> MongoSyncDatabase::find_routes_by_guild(uint64_t guild
   }
   bson_error_t err{};
   if (mongoc_cursor_error(cur.get(), &err)) {
-    throw std::runtime_error(std::string("MongoDB find_routes_by_guild failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB find_routes_by_guild failed: ") + err.message);
   }
   return out;
 }
@@ -969,7 +979,7 @@ std::optional<SyncedThread> MongoSyncDatabase::find_thread_by_id(uint64_t thread
   }
   bson_error_t err{};
   if (mongoc_cursor_error(cur.get(), &err)) {
-    throw std::runtime_error(std::string("MongoDB find_thread_by_id failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB find_thread_by_id failed: ") + err.message);
   }
   return std::nullopt;
 }
@@ -994,7 +1004,7 @@ std::optional<SyncedThread> MongoSyncDatabase::find_thread_by_issue(
   }
   bson_error_t err{};
   if (mongoc_cursor_error(cur.get(), &err)) {
-    throw std::runtime_error(std::string("MongoDB find_thread_by_issue failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB find_thread_by_issue failed: ") + err.message);
   }
   return std::nullopt;
 }
@@ -1018,7 +1028,7 @@ std::vector<SyncedThread> MongoSyncDatabase::find_threads_by_issue(
   }
   bson_error_t err{};
   if (mongoc_cursor_error(cur.get(), &err)) {
-    throw std::runtime_error(std::string("MongoDB find_threads_by_issue failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB find_threads_by_issue failed: ") + err.message);
   }
   return out;
 }
@@ -1038,7 +1048,7 @@ std::vector<SyncedThread> MongoSyncDatabase::find_threads_by_forum(uint64_t foru
   }
   bson_error_t err{};
   if (mongoc_cursor_error(cur.get(), &err)) {
-    throw std::runtime_error(std::string("MongoDB find_threads_by_forum failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB find_threads_by_forum failed: ") + err.message);
   }
   return out;
 }
@@ -1062,7 +1072,7 @@ std::vector<SyncedThread> MongoSyncDatabase::find_threads_by_guild(uint64_t guil
   }
   bson_error_t err{};
   if (mongoc_cursor_error(cur.get(), &err)) {
-    throw std::runtime_error(std::string("MongoDB find_threads_by_guild failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB find_threads_by_guild failed: ") + err.message);
   }
   return out;
 }
@@ -1085,7 +1095,7 @@ std::vector<SyncedThread> MongoSyncDatabase::find_open_threads(size_t limit) {
   }
   bson_error_t err{};
   if (mongoc_cursor_error(cur.get(), &err)) {
-    throw std::runtime_error(std::string("MongoDB find_open_threads failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB find_open_threads failed: ") + err.message);
   }
   return out;
 }
@@ -1106,7 +1116,7 @@ void MongoSyncDatabase::update_thread_last_message(uint64_t thread_id, uint64_t 
   bson_error_t err{};
   if (!mongoc_collection_update_one(coll.get(), filter.get(), update.get(), nullptr, &reply.doc,
                                     &err)) {
-    throw std::runtime_error(std::string("MongoDB update_thread_last_message failed: ") +
+    throw_mongo_error(std::string("MongoDB update_thread_last_message failed: ") +
                              err.message);
   }
 }
@@ -1127,7 +1137,7 @@ std::optional<SyncedMessage> MongoSyncDatabase::find_message_by_discord_id(
   }
   bson_error_t err{};
   if (mongoc_cursor_error(cur.get(), &err)) {
-    throw std::runtime_error(std::string("MongoDB find_message_by_discord_id failed: ") +
+    throw_mongo_error(std::string("MongoDB find_message_by_discord_id failed: ") +
                              err.message);
   }
   return std::nullopt;
@@ -1151,7 +1161,7 @@ std::optional<SyncedMessage> MongoSyncDatabase::find_message_by_github_id(
   }
   bson_error_t err{};
   if (mongoc_cursor_error(cur.get(), &err)) {
-    throw std::runtime_error(std::string("MongoDB find_message_by_github_id failed: ") +
+    throw_mongo_error(std::string("MongoDB find_message_by_github_id failed: ") +
                              err.message);
   }
   return std::nullopt;
@@ -1173,7 +1183,7 @@ std::vector<SyncedMessage> MongoSyncDatabase::find_messages_by_github_id(
   }
   bson_error_t err{};
   if (mongoc_cursor_error(cur.get(), &err)) {
-    throw std::runtime_error(std::string("MongoDB find_messages_by_github_id failed: ") +
+    throw_mongo_error(std::string("MongoDB find_messages_by_github_id failed: ") +
                              err.message);
   }
   return out;
@@ -1196,7 +1206,7 @@ std::optional<SyncedMessage> MongoSyncDatabase::find_starter_message(uint64_t th
   }
   bson_error_t err{};
   if (mongoc_cursor_error(cur.get(), &err)) {
-    throw std::runtime_error(std::string("MongoDB find_starter_message failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB find_starter_message failed: ") + err.message);
   }
   return std::nullopt;
 }
@@ -1217,7 +1227,7 @@ std::optional<ForumWebhook> MongoSyncDatabase::find_forum_webhook(uint64_t forum
   }
   bson_error_t err{};
   if (mongoc_cursor_error(cur.get(), &err)) {
-    throw std::runtime_error(std::string("MongoDB find_forum_webhook failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB find_forum_webhook failed: ") + err.message);
   }
   return std::nullopt;
 }
@@ -1232,7 +1242,7 @@ void MongoSyncDatabase::delete_forum_webhook(uint64_t forum_channel_id) {
   ScopedBson reply;
   bson_error_t err{};
   if (!mongoc_collection_delete_many(coll.get(), filter.get(), nullptr, &reply.doc, &err)) {
-    throw std::runtime_error(std::string("MongoDB delete_forum_webhook failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB delete_forum_webhook failed: ") + err.message);
   }
 }
 
@@ -1253,7 +1263,7 @@ std::optional<uint64_t> MongoSyncDatabase::find_discord_tag(uint64_t forum_chann
   }
   bson_error_t err{};
   if (mongoc_cursor_error(cur.get(), &err)) {
-    throw std::runtime_error(std::string("MongoDB find_discord_tag failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB find_discord_tag failed: ") + err.message);
   }
   return std::nullopt;
 }
@@ -1275,7 +1285,7 @@ std::optional<std::string> MongoSyncDatabase::find_github_label(uint64_t forum_c
   }
   bson_error_t err{};
   if (mongoc_cursor_error(cur.get(), &err)) {
-    throw std::runtime_error(std::string("MongoDB find_github_label failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB find_github_label failed: ") + err.message);
   }
   return std::nullopt;
 }
@@ -1301,7 +1311,7 @@ void MongoSyncDatabase::upsert_tag_mapping(uint64_t forum_channel_id,
   bson_error_t err{};
   if (!mongoc_collection_update_one(coll.get(), filter.get(), update.get(), opts.get(), &reply.doc,
                                     &err)) {
-    throw std::runtime_error(std::string("MongoDB upsert_tag_mapping failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB upsert_tag_mapping failed: ") + err.message);
   }
 }
 
@@ -1338,7 +1348,7 @@ void MongoSyncDatabase::save_pending_verification(const PendingVerification& pen
   bson_error_t err{};
   if (!mongoc_collection_update_one(coll.get(), filter.get(), update.get(), opts.get(), &reply.doc,
                                     &err)) {
-    throw std::runtime_error(std::string("MongoDB save_pending_verification failed: ") +
+    throw_mongo_error(std::string("MongoDB save_pending_verification failed: ") +
                              err.message);
   }
 }
@@ -1357,7 +1367,7 @@ std::optional<PendingVerification> MongoSyncDatabase::consume_pending_verificati
     bson_error_t err{};
     if (!mongoc_collection_delete_many(coll.get(), purge_filter.get(), nullptr, &purge_reply.doc,
                                        &err)) {
-      throw std::runtime_error(std::string("MongoDB purge pending_verifications failed: ") +
+      throw_mongo_error(std::string("MongoDB purge pending_verifications failed: ") +
                                err.message);
     }
   }
@@ -1371,7 +1381,7 @@ std::optional<PendingVerification> MongoSyncDatabase::consume_pending_verificati
   bson_error_t err{};
   if (!mongoc_collection_find_and_modify_with_opts(coll.get(), query.get(), opts.get(),
                                                    &reply.doc, &err)) {
-    throw std::runtime_error(std::string("MongoDB consume_pending_verification failed: ") +
+    throw_mongo_error(std::string("MongoDB consume_pending_verification failed: ") +
                              err.message);
   }
 
@@ -1426,7 +1436,7 @@ void MongoSyncDatabase::upsert_linked_user(const LinkedGitHubUser& user) {
   bson_error_t err{};
   if (!mongoc_collection_update_one(coll.get(), filter.get(), update.get(), opts.get(), &reply.doc,
                                     &err)) {
-    throw std::runtime_error(std::string("MongoDB upsert_linked_user failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB upsert_linked_user failed: ") + err.message);
   }
 }
 
@@ -1451,7 +1461,7 @@ std::optional<LinkedGitHubUser> MongoSyncDatabase::find_linked_user(uint64_t dis
   }
   bson_error_t err{};
   if (mongoc_cursor_error(cur.get(), &err)) {
-    throw std::runtime_error(std::string("MongoDB find_linked_user failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB find_linked_user failed: ") + err.message);
   }
   return std::nullopt;
 }
@@ -1465,7 +1475,7 @@ void MongoSyncDatabase::delete_linked_user(uint64_t discord_user_id) {
   ScopedBson reply;
   bson_error_t err{};
   if (!mongoc_collection_delete_many(coll.get(), filter.get(), nullptr, &reply.doc, &err)) {
-    throw std::runtime_error(std::string("MongoDB delete_linked_user failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB delete_linked_user failed: ") + err.message);
   }
 }
 
@@ -1483,7 +1493,7 @@ int64_t MongoSyncDatabase::get_repo_sync_checkpoint(const std::string& repo_full
   }
   bson_error_t err{};
   if (mongoc_cursor_error(cur.get(), &err)) {
-    throw std::runtime_error(std::string("MongoDB get_repo_sync_checkpoint failed: ") +
+    throw_mongo_error(std::string("MongoDB get_repo_sync_checkpoint failed: ") +
                              err.message);
   }
   return 0;
@@ -1506,7 +1516,7 @@ void MongoSyncDatabase::upsert_repo_sync_checkpoint(const std::string& repo_full
   bson_error_t err{};
   if (!mongoc_collection_update_one(coll.get(), filter.get(), update.get(), opts.get(), &reply.doc,
                                     &err)) {
-    throw std::runtime_error(std::string("MongoDB upsert_repo_sync_checkpoint failed: ") +
+    throw_mongo_error(std::string("MongoDB upsert_repo_sync_checkpoint failed: ") +
                              err.message);
   }
 }
@@ -1521,7 +1531,7 @@ void MongoSyncDatabase::delete_thread(uint64_t thread_id) {
     ScopedBson reply;
     bson_error_t err{};
     if (!mongoc_collection_delete_many(msgs.get(), filter.get(), nullptr, &reply.doc, &err)) {
-      throw std::runtime_error(std::string("MongoDB delete thread messages failed: ") +
+      throw_mongo_error(std::string("MongoDB delete thread messages failed: ") +
                                err.message);
     }
   }
@@ -1531,7 +1541,7 @@ void MongoSyncDatabase::delete_thread(uint64_t thread_id) {
   ScopedBson reply;
   bson_error_t err{};
   if (!mongoc_collection_delete_many(threads.get(), filter.get(), nullptr, &reply.doc, &err)) {
-    throw std::runtime_error(std::string("MongoDB delete_thread failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB delete_thread failed: ") + err.message);
   }
 }
 
@@ -1545,7 +1555,7 @@ void MongoSyncDatabase::delete_message(uint64_t discord_msg_id) {
   ScopedBson reply;
   bson_error_t err{};
   if (!mongoc_collection_delete_many(coll.get(), filter.get(), nullptr, &reply.doc, &err)) {
-    throw std::runtime_error(std::string("MongoDB delete_message failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB delete_message failed: ") + err.message);
   }
 }
 
@@ -1566,7 +1576,7 @@ void MongoSyncDatabase::delete_route(uint64_t guild_id,
   ScopedBson reply;
   bson_error_t err{};
   if (!mongoc_collection_delete_many(coll.get(), filter.get(), nullptr, &reply.doc, &err)) {
-    throw std::runtime_error(std::string("MongoDB delete_route failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB delete_route failed: ") + err.message);
   }
 }
 
@@ -1583,7 +1593,7 @@ void MongoSyncDatabase::delete_binding_if_unused(uint64_t guild_id,
   const int64_t remaining = mongoc_collection_count_documents(routes.get(), count_filter.get(),
                                                               nullptr, nullptr, nullptr, &err);
   if (remaining < 0) {
-    throw std::runtime_error(std::string("MongoDB count active routes failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB count active routes failed: ") + err.message);
   }
   if (remaining == 0) {
     auto bindings = impl_->collection("repo_bindings", config_.database);
@@ -1593,7 +1603,7 @@ void MongoSyncDatabase::delete_binding_if_unused(uint64_t guild_id,
     ScopedBson reply;
     if (!mongoc_collection_delete_many(bindings.get(), del_filter.get(), nullptr, &reply.doc,
                                        &err)) {
-      throw std::runtime_error(std::string("MongoDB delete unused binding failed: ") + err.message);
+      throw_mongo_error(std::string("MongoDB delete unused binding failed: ") + err.message);
     }
   }
 }
@@ -1624,7 +1634,7 @@ std::optional<OutboxJob> MongoSyncDatabase::claim_next_ready_job(int64_t now_epo
   }
   bson_error_t err{};
   if (mongoc_cursor_error(cur.get(), &err)) {
-    throw std::runtime_error(std::string("MongoDB claim_next_ready_job failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB claim_next_ready_job failed: ") + err.message);
   }
   return std::nullopt;
 }
@@ -1638,7 +1648,7 @@ void MongoSyncDatabase::complete_job(int64_t job_id) {
   ScopedBson reply;
   bson_error_t err{};
   if (!mongoc_collection_delete_many(coll.get(), filter.get(), nullptr, &reply.doc, &err)) {
-    throw std::runtime_error(std::string("MongoDB complete_job failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB complete_job failed: ") + err.message);
   }
 }
 
@@ -1652,7 +1662,7 @@ size_t MongoSyncDatabase::pending_job_count() {
   const int64_t n = mongoc_collection_count_documents(coll.get(), filter.get(), nullptr, nullptr,
                                                       nullptr, &err);
   if (n < 0) {
-    throw std::runtime_error(std::string("MongoDB pending_job_count failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB pending_job_count failed: ") + err.message);
   }
   return static_cast<size_t>(n);
 }
@@ -1667,7 +1677,7 @@ size_t MongoSyncDatabase::failed_job_count(int max_attempts) {
   const int64_t n = mongoc_collection_count_documents(coll.get(), filter.get(), nullptr, nullptr,
                                                       nullptr, &err);
   if (n < 0) {
-    throw std::runtime_error(std::string("MongoDB failed_job_count failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB failed_job_count failed: ") + err.message);
   }
   return static_cast<size_t>(n);
 }
@@ -1690,7 +1700,7 @@ std::vector<OutboxJob> MongoSyncDatabase::find_failed_jobs(int max_attempts, siz
   }
   bson_error_t err{};
   if (mongoc_cursor_error(cur.get(), &err)) {
-    throw std::runtime_error(std::string("MongoDB find_failed_jobs failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB find_failed_jobs failed: ") + err.message);
   }
   return out;
 }
@@ -1724,7 +1734,7 @@ void MongoSyncDatabase::upsert_role_permission(const RolePermissionRule& rule) {
   bson_error_t err{};
   if (!mongoc_collection_update_one(coll.get(), filter.get(), update.get(), opts.get(), &reply.doc,
                                     &err)) {
-    throw std::runtime_error(std::string("MongoDB upsert_role_permission failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB upsert_role_permission failed: ") + err.message);
   }
 }
 
@@ -1742,7 +1752,7 @@ void MongoSyncDatabase::delete_role_permission(uint64_t guild_id,
   ScopedBson reply;
   bson_error_t err{};
   if (!mongoc_collection_delete_many(coll.get(), filter.get(), nullptr, &reply.doc, &err)) {
-    throw std::runtime_error(std::string("MongoDB delete_role_permission failed: ") + err.message);
+    throw_mongo_error(std::string("MongoDB delete_role_permission failed: ") + err.message);
   }
 }
 
@@ -1772,7 +1782,7 @@ std::vector<RolePermissionRule> MongoSyncDatabase::find_role_permissions_by_guil
   }
   bson_error_t err{};
   if (mongoc_cursor_error(cur.get(), &err)) {
-    throw std::runtime_error(std::string("MongoDB find_role_permissions_by_guild failed: ") +
+    throw_mongo_error(std::string("MongoDB find_role_permissions_by_guild failed: ") +
                              err.message);
   }
   return out;
