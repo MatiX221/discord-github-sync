@@ -9,7 +9,9 @@
 
 #include "config/AppConfig.hpp"
 #include "storage/ISyncDatabase.hpp"
+#include "storage/MongoSyncDatabase.hpp"
 #include "storage/MySqlSyncDatabase.hpp"
+#include "storage/PostgresSyncDatabase.hpp"
 #include "storage/SqliteSyncDatabase.hpp"
 
 namespace syncbot {
@@ -63,11 +65,11 @@ std::unique_ptr<ISyncDatabase> DatabaseFactory::create(const AppConfig& config) 
   if (driver == "sqlite" || driver == "sqlite3") {
     db = std::make_unique<SqliteSyncDatabase>(strip_sqlite_scheme(config.db_uri));
   } else if (driver == "postgres" || driver == "postgresql") {
-    throw std::runtime_error("PostgreSQL backend is not implemented yet");
+    db = std::make_unique<PostgresSyncDatabase>(config.db_uri);
   } else if (driver == "mysql" || driver == "mariadb") {
     db = std::make_unique<MySqlSyncDatabase>(config.db_uri);
   } else if (driver == "mongodb" || driver == "mongo") {
-    throw std::runtime_error("MongoDB backend is not implemented yet");
+    db = std::make_unique<MongoSyncDatabase>(config.db_uri);
   } else {
     throw std::runtime_error("Unsupported database driver: '" + config.db_driver + "'");
   }
