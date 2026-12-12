@@ -9,6 +9,7 @@ A native C++20 daemon built with [D++](https://github.com/brainboxdotcc/DPP) tha
 | **Author** | [MatiX221](https://github.com/MatiX221) |
 | **Deployment** | Multi-stage [Dockerfile](./Dockerfile) + [compose.yaml](./compose.yaml) |
 | **Storage** | Persistent SQLite (WAL mode), PostgreSQL, MySQL / MariaDB, or MongoDB via `ISyncDatabase` |
+| **Hosted App** | [Install GitHub App](https://github.com/apps/matix-discord-sync) · [Invite Discord Bot](https://discord.com/oauth2/authorize?client_id=1580344731412602962&permissions=326954478608&integration_type=0&scope=bot+applications.commands) |
 
 > **First setup:** Discord Forum channels require **Message Content Intent** for live message syncing, and `/bind` requires either a **GitHub App** configuration or a **Personal Access Token (`GITHUB_PAT`)**.
 
@@ -16,10 +17,11 @@ A native C++20 daemon built with [D++](https://github.com/brainboxdotcc/DPP) tha
 
 ## Contents
 
-- [discord-github-sync](#discord-github-sync)
+- [Discord Github Sync](#discord-github-sync)
   - [Contents](#contents)
   - [Features](#features)
     - [Feature notes](#feature-notes)
+  - [Hosted Setup (Quick Start)](#hosted-setup-quick-start)
   - [Prerequisites](#prerequisites)
     - [1. Discord Bot Setup](#1-discord-bot-setup)
     - [2. GitHub Authentication Setup](#2-github-authentication-setup)
@@ -58,6 +60,27 @@ A native C++20 daemon built with [D++](https://github.com/brainboxdotcc/DPP) tha
 - **Shared vs. Separate Forums:** If Issues and PRs share the same Forum channel, thread titles are prefixed `[Issue #12]` and `[PR #15]` (otherwise `[#12]`). Creating a manual thread inside a PR-only Forum automatically notices and archives the thread since PRs require a Git branch on GitHub.
 - **Duplicate Marking:** Running `/mark status:duplicate duplicate_of:<issue|#thread>` closes the issue with `state_reason: "duplicate"`, posts a clickable `Duplicate of #...` link on GitHub, and posts a clickable `<#thread_id>` reference in Discord.
 - **Permission Checks (`/ranks`):** Server Owners, `Administrator`, and `Manage Server` (`MANAGE_GUILD`) always retain full access and control `/ranks`. Out of the box, `@everyone` can create issues (`create_issues`), triage their own threads (`triage_own`), and sync thread replies (`sync_comments`), while administrative/triage-any actions (`manage_bindings`, `import`, `view_status`, `triage_any`) can be delegated to any Discord role (server-wide or per-repo) via `/ranks`. Direct Discord UI thread edits/closes remain unrestricted; only bot commands and Discord → GitHub creation/comment sync are gated by `/ranks`.
+
+---
+
+## Hosted Setup (Quick Start)
+
+If you are connecting repositories to the hosted **matix-discord-sync** instance rather than self-hosting:
+
+1. **Install the GitHub App:** Open [github.com/apps/matix-discord-sync](https://github.com/apps/matix-discord-sync), click **Install** (or **Configure**), choose the target GitHub account/organization, and grant access to **All repositories** or **Only select repositories**.
+2. **Invite the Discord Bot & Prepare Forums:** Add the bot to your Discord server using the [Discord Bot Invite Link](https://discord.com/oauth2/authorize?client_id=1580344731412602962&permissions=326954478608&integration_type=0&scope=bot+applications.commands) *(keeps the pre-selected permissions intact)*. Create one or two **Forum** channels (a shared Forum for both Issues & PRs, or separate Forums for each).
+3. **Bind Repository:** In Discord, run:
+   ```text
+   /bind repo:owner/repo issues_channel:#issues-forum prs_channel:#prs-forum
+   ```
+   *(Use the same Forum channel for both if you want unified tracking, or omit one if you only want Issues or PRs synced.)*
+4. **Verify Ownership:** Click the ephemeral **Authorize with GitHub** link returned by `/bind` to confirm you have write/admin access to that repository.
+5. **Optional Next Steps:**
+   - Run `/import` to backfill existing open or closed Issues and Pull Requests into your Forum.
+   - Run `/link` so your Discord issues and replies post natively under your personal GitHub account.
+   - Run `/ranks` (Server Admin) to configure role-based presets or individual bot permissions.
+
+> Want to run your own isolated instance? Follow [Prerequisites](#prerequisites) and [Installation & Deployment](#installation--deployment) below.
 
 ---
 
