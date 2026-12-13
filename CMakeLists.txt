@@ -28,9 +28,9 @@ target_compile_options(sync_build_options INTERFACE
   $<$<CXX_COMPILER_ID:MSVC>:/W4 /permissive- /utf-8>
   $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -Wpedantic>
 
-  # Dev (Debug): no optimizations, full debug info
-  $<$<AND:$<CONFIG:Debug>,$<CXX_COMPILER_ID:MSVC>>:/Od /Zi /RTC1>
-  $<$<AND:$<CONFIG:Debug>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-O0 -g3 -fno-omit-frame-pointer>
+  # Dev (Debug): no optimizations, full debug info, strict warnings as errors
+  $<$<AND:$<CONFIG:Debug>,$<CXX_COMPILER_ID:MSVC>>:/Od /Zi /RTC1 /WX>
+  $<$<AND:$<CONFIG:Debug>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-O0 -g3 -fno-omit-frame-pointer -Wall -Wextra -Werror>
 
   # Prod (Release / RelWithDebInfo): O2, dead-strippable sections, and ELF visibility/PLT optimizations
   $<$<AND:$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>,$<CXX_COMPILER_ID:MSVC>>:/O2 /Oi /Gw>
@@ -254,6 +254,20 @@ if(SYNC_LIB_SOURCES)
     elseif(TARGET dppstatic)
       target_link_libraries(sync_bot_lib PUBLIC dppstatic)
     endif()
+
+    foreach(_dpp_tgt IN ITEMS dpp dpp::dpp dppstatic)
+      if(TARGET ${_dpp_tgt})
+        get_target_property(_dpp_alias ${_dpp_tgt} ALIASED_TARGET)
+        if(NOT _dpp_alias)
+          get_target_property(_dpp_inc ${_dpp_tgt} INTERFACE_INCLUDE_DIRECTORIES)
+          if(_dpp_inc)
+            set_target_properties(${_dpp_tgt} PROPERTIES
+              INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${_dpp_inc}"
+            )
+          endif()
+        endif()
+      endif()
+    endforeach()
 
     if(MINGW)
       foreach(_dpp_tgt IN ITEMS dpp dppstatic)

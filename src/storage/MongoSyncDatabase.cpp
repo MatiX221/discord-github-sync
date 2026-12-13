@@ -48,7 +48,40 @@ using ClientPtr = std::unique_ptr<mongoc_client_t, decltype(&mongoc_client_destr
 using CollectionPtr =
     std::unique_ptr<mongoc_collection_t, decltype(&mongoc_collection_destroy)>;
 using CursorPtr = std::unique_ptr<mongoc_cursor_t, decltype(&mongoc_cursor_destroy)>;
-using BsonPtr = std::unique_ptr<bson_t, decltype(&bson_destroy)>;
+
+class BsonPtr {
+public:
+  BsonPtr() noexcept = default;
+  BsonPtr(bson_t* ptr, void (*)(bson_t*)) noexcept : ptr_(ptr) {}
+  explicit BsonPtr(bson_t* ptr) noexcept : ptr_(ptr) {}
+  ~BsonPtr() { reset(); }
+
+  BsonPtr(const BsonPtr&) = delete;
+  BsonPtr& operator=(const BsonPtr&) = delete;
+  BsonPtr(BsonPtr&& other) noexcept : ptr_(other.ptr_) { other.ptr_ = nullptr; }
+  BsonPtr& operator=(BsonPtr&& other) noexcept {
+    if (this != &other) {
+      reset();
+      ptr_ = other.ptr_;
+      other.ptr_ = nullptr;
+    }
+    return *this;
+  }
+
+  bson_t* get() const noexcept { return ptr_; }
+  explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+  void reset(bson_t* ptr = nullptr) noexcept {
+    if (ptr_) {
+      bson_destroy(ptr_);
+    }
+    ptr_ = ptr;
+  }
+
+private:
+  bson_t* ptr_ = nullptr;
+};
+
 using FindAndModifyOptsPtr =
     std::unique_ptr<mongoc_find_and_modify_opts_t, decltype(&mongoc_find_and_modify_opts_destroy)>;
 
