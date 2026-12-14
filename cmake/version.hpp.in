@@ -1,0 +1,16 @@
+#ifndef SYNCBOT_VERSION_HPP
+#define SYNCBOT_VERSION_HPP
+
+#include <string_view>
+
+#define SYNCBOT_PROJECT_VERSION "@PROJECT_VERSION@"
+#define SYNCBOT_GIT_COMMIT_SHA "@GIT_COMMIT_SHA@"
+
+namespace syncbot::build_info {
+
+inline constexpr std::string_view PROJECT_VERSION = "@PROJECT_VERSION@";
+inline constexpr std::string_view GIT_COMMIT_SHA = "@GIT_COMMIT_SHA@";
+
+}  // namespace syncbot::build_info
+
+#endif  // SYNCBOT_VERSION_HPP

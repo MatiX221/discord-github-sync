@@ -1,5 +1,45 @@
 cmake_minimum_required(VERSION 3.22)
+
+set(_syncbot_cli_version "")
+if(DEFINED PROJECT_VERSION AND NOT "${PROJECT_VERSION}" STREQUAL "")
+  string(REGEX REPLACE "^v" "" _syncbot_cli_version "${PROJECT_VERSION}")
+endif()
+
 project(discord-github-sync VERSION 0.1.0 LANGUAGES C CXX)
+
+if(NOT "${_syncbot_cli_version}" STREQUAL "")
+  set(PROJECT_VERSION "${_syncbot_cli_version}")
+endif()
+
+set(_syncbot_git_sha "")
+if(DEFINED GIT_COMMIT_SHA AND NOT "${GIT_COMMIT_SHA}" STREQUAL "")
+  set(_syncbot_git_sha "${GIT_COMMIT_SHA}")
+else()
+  find_package(Git QUIET)
+  if(Git_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
+    execute_process(
+      COMMAND "${GIT_EXECUTABLE}" rev-parse --short HEAD
+      WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+      OUTPUT_VARIABLE _syncbot_git_sha
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      ERROR_QUIET
+      RESULT_VARIABLE _syncbot_git_res
+    )
+    if(NOT _syncbot_git_res EQUAL 0)
+      set(_syncbot_git_sha "")
+    endif()
+  endif()
+endif()
+if("${_syncbot_git_sha}" STREQUAL "")
+  set(_syncbot_git_sha "unknown")
+endif()
+set(GIT_COMMIT_SHA "${_syncbot_git_sha}")
+
+configure_file(
+  "${CMAKE_CURRENT_SOURCE_DIR}/cmake/version.hpp.in"
+  "${CMAKE_CURRENT_BINARY_DIR}/generated/version.hpp"
+  @ONLY
+)
 
 if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE "Debug" CACHE STRING "Build type (Debug, Release, RelWithDebInfo)" FORCE)
@@ -10,6 +50,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(ENABLE_LTO "Enable link-time optimization (LTO/IPO) for Release builds" ON)
+option(ENABLE_SANITIZERS "Enable ASan/UBSan sanitizers for non-Release GCC/Clang builds" OFF)
 option(BUILD_TESTS "Build unit tests" OFF)
 
 find_package(Threads REQUIRED)
@@ -31,6 +72,7 @@ target_compile_options(sync_build_options INTERFACE
   # Dev (Debug): no optimizations, full debug info, strict warnings as errors
   $<$<AND:$<CONFIG:Debug>,$<CXX_COMPILER_ID:MSVC>>:/Od /Zi /RTC1 /WX>
   $<$<AND:$<CONFIG:Debug>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-O0 -g3 -fno-omit-frame-pointer -Wall -Wextra -Werror>
+  $<$<AND:$<BOOL:${ENABLE_SANITIZERS}>,$<NOT:$<CXX_COMPILER_ID:MSVC>>,$<NOT:$<CONFIG:Release>>>:-fsanitize=address,undefined -fno-omit-frame-pointer>
 
   # Prod (Release / RelWithDebInfo): O2, dead-strippable sections, and ELF visibility/PLT optimizations
   $<$<AND:$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>,$<CXX_COMPILER_ID:MSVC>>:/O2 /Oi /Gw>
@@ -50,6 +92,7 @@ target_link_options(sync_build_options INTERFACE
   $<$<AND:$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>,$<CXX_COMPILER_ID:MSVC>>:/OPT:REF /OPT:ICF>
   $<$<AND:$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-Wl,--gc-sections>
   $<$<AND:$<CONFIG:Release>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-s>
+  $<$<AND:$<BOOL:${ENABLE_SANITIZERS}>,$<NOT:$<CXX_COMPILER_ID:MSVC>>,$<NOT:$<CONFIG:Release>>>:-fsanitize=address,undefined>
 )
 
 function(syncbot_apply_build_profile target_name)
@@ -66,7 +109,10 @@ function(syncbot_apply_build_profile target_name)
 endfunction()
 
 add_library(sync_models INTERFACE)
-target_include_directories(sync_models INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_include_directories(sync_models INTERFACE
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
+  ${CMAKE_CURRENT_BINARY_DIR}/generated
+)
 target_compile_features(sync_models INTERFACE cxx_std_20)
 
 file(GLOB_RECURSE SYNC_LIB_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
