@@ -223,6 +223,23 @@ if(SYNC_LIB_SOURCES)
         GIT_SHALLOW TRUE
       )
       FetchContent_MakeAvailable(dpp)
+
+      set(_dpp_discordclient_cpp "${dpp_SOURCE_DIR}/src/dpp/discordclient.cpp")
+      if(EXISTS "${_dpp_discordclient_cpp}")
+        file(READ "${_dpp_discordclient_cpp}" _dpp_dc_src)
+        string(REPLACE "\r\n" "\n" _dpp_dc_norm "${_dpp_dc_src}")
+        set(_dpp_dc_old
+          "if ((time(nullptr) - this->last_heartbeat_ack) > heartbeat_interval * 2) {\n\t\t\tlog(dpp::ll_warning, \"Missed heartbeat ACK, forcing reconnection to session \" + sessionid);\n\t\t\tmessage_queue.clear();\n\t\t\tclose_socket(sfd);\n\t\t\treturn;\n\t\t}"
+        )
+        set(_dpp_dc_new
+          "const time_t ack_timeout_sec = (heartbeat_interval >= 1000) ? ((static_cast<time_t>(heartbeat_interval) * 2) / 1000) : 2;\n\t\tif (heartbeat_interval > 0 && (time(nullptr) - this->last_heartbeat_ack) > ack_timeout_sec) {\n\t\t\tlog(dpp::ll_warning, \"Missed heartbeat ACK, forcing reconnection to session \" + sessionid);\n\t\t\tmessage_queue.clear();\n\t\t\tthis->close();\n\t\t\treturn;\n\t\t}"
+        )
+        string(REPLACE "${_dpp_dc_old}" "${_dpp_dc_new}" _dpp_dc_patched "${_dpp_dc_norm}")
+        if(NOT _dpp_dc_patched STREQUAL "${_dpp_dc_norm}")
+          file(WRITE "${_dpp_discordclient_cpp}" "${_dpp_dc_patched}")
+          message(STATUS "Patched DPP discordclient.cpp missed-heartbeat-ACK reconnect handling")
+        endif()
+      endif()
     endif()
 
     find_package(httplib CONFIG QUIET)

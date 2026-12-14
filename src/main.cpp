@@ -31,6 +31,10 @@
 namespace {
 
 std::atomic<bool> g_shutdown_requested{false};
+std::atomic<bool> g_restart_requested{false};
+std::atomic<int> g_missed_ack_streak{0};
+
+constexpr int kMaxMissedAckStreakBeforeRestart = 5;
 
 void signal_handler(int /*signum*/) {
   g_shutdown_requested.store(true);
@@ -60,6 +64,20 @@ int main() {
     dpp::cluster cluster(config.discord_token,
                          dpp::i_default_intents | dpp::i_message_content | dpp::i_guilds);
     cluster.on_log([](const dpp::log_t& log) {
+      if (log.message.find("Missed heartbeat ACK") != std::string::npos) {
+        const int streak = g_missed_ack_streak.fetch_add(1) + 1;
+        if (streak == kMaxMissedAckStreakBeforeRestart) {
+          syncbot::Logger::error(
+              "[watchdog] Detected repeated DPP missed heartbeat ACK loop; requesting restart");
+          g_restart_requested.store(true);
+          g_shutdown_requested.store(true);
+        }
+      } else if (log.message.find("ready!") != std::string::npos ||
+                 log.message.find("Resumed session") != std::string::npos ||
+                 log.message.find("Reconnecting shard") != std::string::npos) {
+        g_missed_ack_streak.store(0);
+      }
+
       syncbot::LogLevel mapped = syncbot::LogLevel::Info;
       if (log.severity <= dpp::ll_debug) {
         mapped = syncbot::LogLevel::Debug;
@@ -139,7 +157,7 @@ int main() {
     cluster.shutdown();
     db->shutdown();
     syncbot::Logger::shutdown();
-    return EXIT_SUCCESS;
+    return g_restart_requested.load() ? EXIT_FAILURE : EXIT_SUCCESS;
   } catch (const std::exception& ex) {
     if (logger_initialized) {
       syncbot::Logger::error(std::string("Fatal startup error: ") + ex.what());
