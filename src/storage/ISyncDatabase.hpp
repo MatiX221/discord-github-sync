@@ -62,8 +62,7 @@ public:
   virtual std::vector<SyncedThread> find_threads_by_issue(const std::string& repo_full_name,
                                                           int number) = 0;
   virtual std::vector<SyncedThread> find_threads_by_forum(uint64_t forum_channel_id) = 0;
-  virtual std::vector<SyncedThread> find_threads_by_guild(uint64_t guild_id,
-                                                          size_t limit = 50) = 0;
+  virtual std::vector<SyncedThread> find_threads_by_guild(uint64_t guild_id, size_t limit = 50) = 0;
   virtual std::vector<SyncedThread> find_open_threads(size_t limit = 200) = 0;
   virtual void update_thread_last_message(uint64_t thread_id, uint64_t message_id) = 0;
 
@@ -81,8 +80,7 @@ public:
                                                    const std::string& github_label) = 0;
   virtual std::optional<std::string> find_github_label(uint64_t forum_channel_id,
                                                        uint64_t discord_tag_id) = 0;
-  virtual void upsert_tag_mapping(uint64_t forum_channel_id,
-                                  const std::string& github_label,
+  virtual void upsert_tag_mapping(uint64_t forum_channel_id, const std::string& github_label,
                                   uint64_t discord_tag_id) = 0;
 
   virtual void save_pending_verification(const PendingVerification& pending) = 0;
@@ -95,8 +93,7 @@ public:
 
   // Guild role permissions (/ranks)
   virtual void upsert_role_permission(const RolePermissionRule& rule) = 0;
-  virtual void delete_role_permission(uint64_t guild_id,
-                                      uint64_t role_id,
+  virtual void delete_role_permission(uint64_t guild_id, uint64_t role_id,
                                       const std::string& repo_full_name) = 0;
   virtual std::vector<RolePermissionRule> find_role_permissions_by_guild(uint64_t guild_id) = 0;
 
@@ -108,11 +105,9 @@ public:
   // Deletions & atomic queue operations
   virtual void delete_thread(uint64_t thread_id) = 0;
   virtual void delete_message(uint64_t discord_msg_id) = 0;
-  virtual void delete_route(uint64_t guild_id,
-                            const std::string& repo_full_name,
+  virtual void delete_route(uint64_t guild_id, const std::string& repo_full_name,
                             std::optional<EntityType> type) = 0;
-  virtual void delete_binding_if_unused(uint64_t guild_id,
-                                        const std::string& repo_full_name) = 0;
+  virtual void delete_binding_if_unused(uint64_t guild_id, const std::string& repo_full_name) = 0;
 
   virtual std::optional<OutboxJob> claim_next_ready_job(int64_t now_epoch_sec,
                                                         int max_attempts) = 0;

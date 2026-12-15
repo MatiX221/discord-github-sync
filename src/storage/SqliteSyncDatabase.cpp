@@ -46,8 +46,8 @@ public:
   Statement& operator=(const Statement&) = delete;
 
   void bind_text(int idx, const std::string& val) {
-    if (sqlite3_bind_text(stmt_, idx, val.c_str(), static_cast<int>(val.size()), SQLITE_TRANSIENT) !=
-        SQLITE_OK) {
+    if (sqlite3_bind_text(stmt_, idx, val.c_str(), static_cast<int>(val.size()),
+                          SQLITE_TRANSIENT) != SQLITE_OK) {
       throw_sqlite_error(std::string("SQLite bind_text failed: ") + sqlite3_errmsg(db_));
     }
   }
@@ -58,9 +58,7 @@ public:
     }
   }
 
-  void bind_uint64(int idx, uint64_t val) {
-    bind_int64(idx, static_cast<int64_t>(val));
-  }
+  void bind_uint64(int idx, uint64_t val) { bind_int64(idx, static_cast<int64_t>(val)); }
 
   void bind_int(int idx, int val) {
     if (sqlite3_bind_int(stmt_, idx, val) != SQLITE_OK) {
@@ -100,7 +98,9 @@ public:
   }
 
   int64_t col_int64(int idx) const { return sqlite3_column_int64(stmt_, idx); }
-  uint64_t col_uint64(int idx) const { return static_cast<uint64_t>(sqlite3_column_int64(stmt_, idx)); }
+  uint64_t col_uint64(int idx) const {
+    return static_cast<uint64_t>(sqlite3_column_int64(stmt_, idx));
+  }
   int col_int(int idx) const { return sqlite3_column_int(stmt_, idx); }
   bool col_is_null(int idx) const { return sqlite3_column_type(stmt_, idx) == SQLITE_NULL; }
 
@@ -175,9 +175,7 @@ SyncedMessage read_message(const Statement& st) {
   return m;
 }
 
-void ensure_column_exists(sqlite3* db,
-                          const char* table_name,
-                          const char* column_name,
+void ensure_column_exists(sqlite3* db, const char* table_name, const char* column_name,
                           const char* alter_sql) {
   std::string pragma = std::string("PRAGMA table_info(") + table_name + ");";
   Statement st(db, pragma.c_str());
@@ -196,7 +194,8 @@ void ensure_column_exists(sqlite3* db,
 
 }  // namespace
 
-SqliteSyncDatabase::SqliteSyncDatabase(std::string db_path) : db_path_(std::move(db_path)) {}
+SqliteSyncDatabase::SqliteSyncDatabase(std::string db_path) : db_path_(std::move(db_path)) {
+}
 
 SqliteSyncDatabase::~SqliteSyncDatabase() {
   shutdown();
@@ -377,9 +376,8 @@ void SqliteSyncDatabase::initialize() {
   ensure_column_exists(
       db_, "synced_threads", "last_discord_message_id",
       "ALTER TABLE synced_threads ADD COLUMN last_discord_message_id INTEGER NOT NULL DEFAULT 0;");
-  ensure_column_exists(
-      db_, "synced_threads", "head_sha",
-      "ALTER TABLE synced_threads ADD COLUMN head_sha TEXT NOT NULL DEFAULT '';");
+  ensure_column_exists(db_, "synced_threads", "head_sha",
+                       "ALTER TABLE synced_threads ADD COLUMN head_sha TEXT NOT NULL DEFAULT '';");
   ensure_column_exists(
       db_, "synced_messages", "author_discord_id",
       "ALTER TABLE synced_messages ADD COLUMN author_discord_id INTEGER NOT NULL DEFAULT 0;");
@@ -437,8 +435,8 @@ void SqliteSyncDatabase::insert(const RepoBinding& binding) {
   st.bind_int64(7, updated);
   st.step_done();
   Logger::debug("[sqlite] Upserted repo binding: " + binding.repo_full_name +
-                " (guild=" + std::to_string(binding.guild_id) + ", auth=" +
-                auth_mode_to_string(binding.auth_mode) + ")");
+                " (guild=" + std::to_string(binding.guild_id) +
+                ", auth=" + auth_mode_to_string(binding.auth_mode) + ")");
 }
 
 void SqliteSyncDatabase::insert(const ChannelRoute& route) {
@@ -708,7 +706,8 @@ std::vector<RepoBinding> SqliteSyncDatabase::find_bindings_by_guild(uint64_t gui
   return result;
 }
 
-std::vector<RepoBinding> SqliteSyncDatabase::find_bindings_by_repo(const std::string& repo_full_name) {
+std::vector<RepoBinding> SqliteSyncDatabase::find_bindings_by_repo(
+    const std::string& repo_full_name) {
   std::lock_guard<std::mutex> lock(mtx_);
   Statement st(db_, R"sql(
     SELECT guild_id, repo_full_name, auth_mode, installation_id, verified_by_discord_user, created_at, updated_at
@@ -746,7 +745,7 @@ std::vector<uint64_t> SqliteSyncDatabase::list_bound_guilds() {
 }
 
 std::vector<ChannelRoute> SqliteSyncDatabase::find_active_routes(const std::string& repo_full_name,
-                                                                   EntityType type) {
+                                                                 EntityType type) {
   std::lock_guard<std::mutex> lock(mtx_);
   Statement st(db_, R"sql(
     SELECT guild_id, repo_full_name, entity_type, forum_channel_id, enabled
@@ -856,7 +855,8 @@ std::vector<SyncedThread> SqliteSyncDatabase::find_threads_by_forum(uint64_t for
   return result;
 }
 
-std::vector<SyncedThread> SqliteSyncDatabase::find_threads_by_guild(uint64_t guild_id, size_t limit) {
+std::vector<SyncedThread> SqliteSyncDatabase::find_threads_by_guild(uint64_t guild_id,
+                                                                    size_t limit) {
   std::lock_guard<std::mutex> lock(mtx_);
   Statement st(db_, R"sql(
     SELECT thread_id, guild_id, forum_channel_id, repo_full_name, number, entity_type, state, title, applied_tags_json, creator_discord_id, last_discord_message_id, head_sha
@@ -998,7 +998,7 @@ void SqliteSyncDatabase::delete_forum_webhook(uint64_t forum_channel_id) {
 }
 
 std::optional<uint64_t> SqliteSyncDatabase::find_discord_tag(uint64_t forum_channel_id,
-                                                               const std::string& github_label) {
+                                                             const std::string& github_label) {
   std::lock_guard<std::mutex> lock(mtx_);
   Statement st(db_, R"sql(
     SELECT discord_tag_id FROM tag_mappings WHERE forum_channel_id = ?1 AND github_label = ?2;
@@ -1012,7 +1012,7 @@ std::optional<uint64_t> SqliteSyncDatabase::find_discord_tag(uint64_t forum_chan
 }
 
 std::optional<std::string> SqliteSyncDatabase::find_github_label(uint64_t forum_channel_id,
-                                                                   uint64_t discord_tag_id) {
+                                                                 uint64_t discord_tag_id) {
   std::lock_guard<std::mutex> lock(mtx_);
   Statement st(db_, R"sql(
     SELECT github_label FROM tag_mappings WHERE forum_channel_id = ?1 AND discord_tag_id = ?2;
@@ -1026,8 +1026,8 @@ std::optional<std::string> SqliteSyncDatabase::find_github_label(uint64_t forum_
 }
 
 void SqliteSyncDatabase::upsert_tag_mapping(uint64_t forum_channel_id,
-                                              const std::string& github_label,
-                                              uint64_t discord_tag_id) {
+                                            const std::string& github_label,
+                                            uint64_t discord_tag_id) {
   std::lock_guard<std::mutex> lock(mtx_);
   Statement st(db_, R"sql(
     INSERT INTO tag_mappings (forum_channel_id, github_label, discord_tag_id)
@@ -1189,8 +1189,8 @@ void SqliteSyncDatabase::delete_thread(uint64_t thread_id) {
       del_th.step_done();
     }
     exec_sql("COMMIT;");
-    Logger::debug("[sqlite] Deleted synced thread and messages (thread=" +
-                  std::to_string(thread_id) + ")");
+    Logger::debug(
+        "[sqlite] Deleted synced thread and messages (thread=" + std::to_string(thread_id) + ")");
   } catch (const std::exception& ex) {
     Logger::error("[sqlite] delete_thread failed for thread=" + std::to_string(thread_id) +
                   "; rolling back: " + ex.what());
@@ -1211,8 +1211,7 @@ void SqliteSyncDatabase::delete_message(uint64_t discord_msg_id) {
   st.step_done();
 }
 
-void SqliteSyncDatabase::delete_route(uint64_t guild_id,
-                                      const std::string& repo_full_name,
+void SqliteSyncDatabase::delete_route(uint64_t guild_id, const std::string& repo_full_name,
                                       std::optional<EntityType> type) {
   std::lock_guard<std::mutex> lock(mtx_);
   if (type.has_value()) {
@@ -1262,7 +1261,7 @@ void SqliteSyncDatabase::delete_binding_if_unused(uint64_t guild_id,
 }
 
 std::optional<OutboxJob> SqliteSyncDatabase::claim_next_ready_job(int64_t now_epoch_sec,
-                                                                    int max_attempts) {
+                                                                  int max_attempts) {
   std::lock_guard<std::mutex> lock(mtx_);
   Statement st(db_, R"sql(
     SELECT j.id, j.ordering_key, j.platform, j.action, j.payload_json, j.attempts, j.next_run_at, j.last_error, j.created_at
@@ -1399,8 +1398,7 @@ void SqliteSyncDatabase::upsert_role_permission(const RolePermissionRule& rule) 
   st.step_done();
 }
 
-void SqliteSyncDatabase::delete_role_permission(uint64_t guild_id,
-                                                uint64_t role_id,
+void SqliteSyncDatabase::delete_role_permission(uint64_t guild_id, uint64_t role_id,
                                                 const std::string& repo_full_name) {
   std::lock_guard<std::mutex> lock(mtx_);
   Statement st(db_, R"sql(

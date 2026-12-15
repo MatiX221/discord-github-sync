@@ -18,8 +18,8 @@ struct ForumTagInfo {
   std::string name;
 };
 
-using CreateForumTagFn = std::function<std::optional<uint64_t>(
-    uint64_t forum_channel_id, const std::string& label_name)>;
+using CreateForumTagFn = std::function<std::optional<uint64_t>(uint64_t forum_channel_id,
+                                                               const std::string& label_name)>;
 
 class TagSyncMapper {
 public:
@@ -29,14 +29,11 @@ public:
   explicit TagSyncMapper(ISyncDatabase& db);
 
   std::vector<uint64_t> github_labels_to_discord_tags(
-      uint64_t forum_channel_id,
-      const std::vector<std::string>& labels,
-      const std::vector<ForumTagInfo>& existing_forum_tags,
-      const CreateForumTagFn& create_tag_fn);
+      uint64_t forum_channel_id, const std::vector<std::string>& labels,
+      const std::vector<ForumTagInfo>& existing_forum_tags, const CreateForumTagFn& create_tag_fn);
 
   std::vector<std::string> discord_tags_to_github_labels(
-      uint64_t forum_channel_id,
-      const std::vector<uint64_t>& tag_ids,
+      uint64_t forum_channel_id, const std::vector<uint64_t>& tag_ids,
       const std::vector<ForumTagInfo>& existing_forum_tags);
 
   static std::string serialize_tags_json(const std::vector<uint64_t>& tag_ids);

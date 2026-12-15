@@ -30,9 +30,7 @@ int64_t current_epoch_seconds() {
 
 }  // namespace
 
-OutboxWorker::OutboxWorker(ISyncDatabase& db,
-                           JobExecutorFn executor,
-                           int max_retries,
+OutboxWorker::OutboxWorker(ISyncDatabase& db, JobExecutorFn executor, int max_retries,
                            int poll_interval_ms)
     : db_(db),
       executor_(std::move(executor)),
@@ -79,10 +77,8 @@ void OutboxWorker::notify() {
   wake_cv_.notify_one();
 }
 
-int64_t OutboxWorker::enqueue(const std::string& ordering_key,
-                              TargetPlatform platform,
-                              OutboxAction action,
-                              const std::string& payload_json) {
+int64_t OutboxWorker::enqueue(const std::string& ordering_key, TargetPlatform platform,
+                              OutboxAction action, const std::string& payload_json) {
   OutboxJob job;
   job.ordering_key = ordering_key;
   job.platform = platform;
@@ -94,8 +90,8 @@ int64_t OutboxWorker::enqueue(const std::string& ordering_key,
 
   const int64_t id = db_.insert(job);
   Logger::debug("[outbox] Enqueued job #" + std::to_string(id) + " (" +
-                outbox_action_to_string(action) + " -> " +
-                target_platform_to_string(platform) + ", key=" + ordering_key + ")");
+                outbox_action_to_string(action) + " -> " + target_platform_to_string(platform) +
+                ", key=" + ordering_key + ")");
   notify();
   return id;
 }
@@ -132,9 +128,8 @@ void OutboxWorker::run_loop() {
 
     if (!did_work) {
       std::unique_lock<std::mutex> lock(wake_mtx_);
-      wake_cv_.wait_for(lock, std::chrono::milliseconds(poll_interval_ms_), [this]() {
-        return notified_ || !running_.load();
-      });
+      wake_cv_.wait_for(lock, std::chrono::milliseconds(poll_interval_ms_),
+                        [this]() { return notified_ || !running_.load(); });
       notified_ = false;
     }
   }
@@ -158,12 +153,11 @@ void OutboxWorker::process_job(const OutboxJob& job) {
     case JobExecutionResult::Outcome::RetryableFailure: {
       const int next_attempts = job.attempts + 1;
       const int64_t delay = compute_backoff_seconds(next_attempts, result.retry_after_seconds);
-      Logger::warn("[outbox] job #" + std::to_string(job.id) + " (" +
-                   outbox_action_to_string(job.action) + " -> " +
-                   target_platform_to_string(job.platform) + ", key=" + job.ordering_key +
-                   ") attempt " + std::to_string(next_attempts) + "/" +
-                   std::to_string(max_retries_) + " failed (retry in " + std::to_string(delay) +
-                   "s): " + result.error_message);
+      Logger::warn(
+          "[outbox] job #" + std::to_string(job.id) + " (" + outbox_action_to_string(job.action) +
+          " -> " + target_platform_to_string(job.platform) + ", key=" + job.ordering_key +
+          ") attempt " + std::to_string(next_attempts) + "/" + std::to_string(max_retries_) +
+          " failed (retry in " + std::to_string(delay) + "s): " + result.error_message);
       db_.update_job_retry(job.id, next_attempts, current_epoch_seconds() + delay,
                            result.error_message);
       break;
@@ -173,8 +167,7 @@ void OutboxWorker::process_job(const OutboxJob& job) {
                     outbox_action_to_string(job.action) + " -> " +
                     target_platform_to_string(job.platform) + ", key=" + job.ordering_key +
                     ") permanently halted: " + result.error_message);
-      db_.update_job_retry(job.id, max_retries_, current_epoch_seconds(),
-                           result.error_message);
+      db_.update_job_retry(job.id, max_retries_, current_epoch_seconds(), result.error_message);
       break;
   }
 }

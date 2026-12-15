@@ -31,20 +31,14 @@ struct AppConfig {
   std::optional<std::filesystem::path> log_file;
   int log_max_size_mb = 10;
 
-  bool has_pat() const noexcept {
-    return !github_pat.empty();
-  }
+  bool has_pat() const noexcept { return !github_pat.empty(); }
 
   bool has_github_app() const noexcept {
-    return !github_app_id.empty() &&
-           !github_app_private_key_path.empty() &&
-           !github_client_id.empty() &&
-           !github_client_secret.empty() &&
-           !public_base_url.empty();
+    return !github_app_id.empty() && !github_app_private_key_path.empty() &&
+           !github_client_id.empty() && !github_client_secret.empty() && !public_base_url.empty();
   }
 };
 
 }  // namespace syncbot
 
 #endif  // SYNCBOT_CONFIG_APP_CONFIG_HPP
-

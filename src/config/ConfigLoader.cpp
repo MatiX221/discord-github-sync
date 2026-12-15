@@ -22,9 +22,8 @@ namespace {
 
 std::string to_lower_ascii(std::string_view sv) {
   std::string out(sv);
-  std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) {
-    return static_cast<char>(std::tolower(c));
-  });
+  std::transform(out.begin(), out.end(), out.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
   return out;
 }
 
@@ -161,16 +160,15 @@ AppConfig ConfigLoader::load() {
     throw std::runtime_error("OUTBOX_MAX_RETRIES must be at least 1");
   }
 
-  const bool any_app_field =
-      !cfg.github_app_id.empty() ||
-      !cfg.github_app_private_key_path.empty() ||
-      !cfg.github_client_id.empty() ||
-      !cfg.github_client_secret.empty();
+  const bool any_app_field = !cfg.github_app_id.empty() ||
+                             !cfg.github_app_private_key_path.empty() ||
+                             !cfg.github_client_id.empty() || !cfg.github_client_secret.empty();
 
   if (any_app_field && !cfg.has_github_app()) {
     std::vector<std::string> missing;
     if (cfg.github_app_id.empty()) missing.emplace_back("GITHUB_APP_ID");
-    if (cfg.github_app_private_key_path.empty()) missing.emplace_back("GITHUB_APP_PRIVATE_KEY_PATH");
+    if (cfg.github_app_private_key_path.empty())
+      missing.emplace_back("GITHUB_APP_PRIVATE_KEY_PATH");
     if (cfg.github_client_id.empty()) missing.emplace_back("GITHUB_CLIENT_ID");
     if (cfg.github_client_secret.empty()) missing.emplace_back("GITHUB_CLIENT_SECRET");
     if (cfg.public_base_url.empty()) missing.emplace_back("PUBLIC_BASE_URL");

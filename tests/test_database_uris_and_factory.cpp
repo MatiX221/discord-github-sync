@@ -28,7 +28,8 @@ void expect_throws(Fn&& fn, const char* label) {
 void test_mysql_uri_parsing() {
   {
     const auto cfg = syncbot::parse_mysql_uri(
-        "mysql://sync%40bot:p%40ss%3A123@db.internal:3307/syncdb?ssl-mode=verify_identity&ssl-ca=/data/ca.pem&connect-timeout=15");
+        "mysql://sync%40bot:p%40ss%3A123@db.internal:3307/syncdb?ssl-mode=verify_identity&ssl-ca=/"
+        "data/ca.pem&connect-timeout=15");
     assert(cfg.user == "sync@bot");
     assert(cfg.password == "p@ss:123");
     assert(cfg.host == "db.internal");
@@ -69,7 +70,8 @@ void test_postgres_uri_parsing() {
 
   {
     const auto cfg = syncbot::parse_postgres_uri(
-        "postgresql://admin:p%40ss@[2001:db8::1]:5433/prod_db?sslmode=verify-full&connect_timeout=7");
+        "postgresql://admin:p%40ss@[2001:db8::1]:5433/"
+        "prod_db?sslmode=verify-full&connect_timeout=7");
     assert(cfg.host == "2001:db8::1");
     assert(cfg.port == 5433);
     assert(cfg.user == "admin");
@@ -78,7 +80,8 @@ void test_postgres_uri_parsing() {
     assert(cfg.ssl_mode == "verify-full");
     assert(cfg.connect_timeout_sec == 7);
     assert(cfg.normalized_uri ==
-           "postgresql://admin:p%40ss@[2001:db8::1]:5433/prod_db?sslmode=verify-full&connect_timeout=7");
+           "postgresql://admin:p%40ss@[2001:db8::1]:5433/"
+           "prod_db?sslmode=verify-full&connect_timeout=7");
   }
 
   {
@@ -100,8 +103,7 @@ void test_postgres_uri_parsing() {
   expect_throws([]() { syncbot::parse_postgres_uri("postgres:///db"); }, "missing postgres host");
   expect_throws([]() { syncbot::parse_postgres_uri("postgres://host:70000/db"); },
                 "postgres port out of range");
-  expect_throws([]() { syncbot::parse_postgres_uri("postgres://[::1/db"); },
-                "malformed IPv6 host");
+  expect_throws([]() { syncbot::parse_postgres_uri("postgres://[::1/db"); }, "malformed IPv6 host");
 }
 
 void test_mongo_uri_parsing() {
@@ -113,8 +115,8 @@ void test_mongo_uri_parsing() {
   }
 
   {
-    const auto cfg = syncbot::parse_mongo_uri(
-        "mongodb+srv://app:pass@cluster0.example.net/prod_sync");
+    const auto cfg =
+        syncbot::parse_mongo_uri("mongodb+srv://app:pass@cluster0.example.net/prod_sync");
     assert(cfg.database == "prod_sync");
   }
 

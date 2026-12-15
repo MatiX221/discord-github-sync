@@ -79,8 +79,8 @@ std::string base64url_encode(const unsigned char* data, std::size_t len) {
     out.push_back(kTable[(val >> 18) & 0x3F]);
     out.push_back(kTable[(val >> 12) & 0x3F]);
   } else if (rem == 2) {
-    uint32_t val = (static_cast<uint32_t>(data[i]) << 16) |
-                   (static_cast<uint32_t>(data[i + 1]) << 8);
+    uint32_t val =
+        (static_cast<uint32_t>(data[i]) << 16) | (static_cast<uint32_t>(data[i + 1]) << 8);
     out.push_back(kTable[(val >> 18) & 0x3F]);
     out.push_back(kTable[(val >> 12) & 0x3F]);
     out.push_back(kTable[(val >> 6) & 0x3F]);
@@ -120,8 +120,7 @@ std::string escape_json_string(std::string_view input) {
   return out;
 }
 
-std::optional<std::string> extract_json_string_field(std::string_view json,
-                                                     std::string_view key) {
+std::optional<std::string> extract_json_string_field(std::string_view json, std::string_view key) {
   const std::string needle = "\"" + std::string(key) + "\"";
   std::size_t pos = json.find(needle);
   while (pos != std::string_view::npos) {
@@ -213,27 +212,21 @@ GitHubAppAuthProvider::GitHubAppAuthProvider(std::string app_id,
                                              ISyncDatabase& db,
                                              TokenExchangePostFn exchange_post_fn)
     : GitHubAppAuthProvider(std::move(app_id),
-                            load_private_key_from_pem(read_file_text(private_key_path)),
-                            db,
-                            std::move(exchange_post_fn)) {}
-
-std::unique_ptr<GitHubAppAuthProvider> GitHubAppAuthProvider::from_pem_string(
-    std::string app_id,
-    const std::string& pem_contents,
-    ISyncDatabase& db,
-    TokenExchangePostFn exchange_post_fn) {
-  return std::unique_ptr<GitHubAppAuthProvider>(new GitHubAppAuthProvider(
-      std::move(app_id),
-      load_private_key_from_pem(pem_contents),
-      db,
-      std::move(exchange_post_fn)));
+                            load_private_key_from_pem(read_file_text(private_key_path)), db,
+                            std::move(exchange_post_fn)) {
 }
 
-GitHubAppAuthProvider::GitHubAppAuthProvider(
-    std::string app_id,
-    std::unique_ptr<EVP_PKEY, EvpPkeyDeleter> private_key,
-    ISyncDatabase& db,
-    TokenExchangePostFn exchange_post_fn)
+std::unique_ptr<GitHubAppAuthProvider> GitHubAppAuthProvider::from_pem_string(
+    std::string app_id, const std::string& pem_contents, ISyncDatabase& db,
+    TokenExchangePostFn exchange_post_fn) {
+  return std::unique_ptr<GitHubAppAuthProvider>(new GitHubAppAuthProvider(
+      std::move(app_id), load_private_key_from_pem(pem_contents), db, std::move(exchange_post_fn)));
+}
+
+GitHubAppAuthProvider::GitHubAppAuthProvider(std::string app_id,
+                                             std::unique_ptr<EVP_PKEY, EvpPkeyDeleter> private_key,
+                                             ISyncDatabase& db,
+                                             TokenExchangePostFn exchange_post_fn)
     : app_id_(std::move(app_id)),
       private_key_(std::move(private_key)),
       db_(db),
@@ -253,8 +246,7 @@ GitHubAppAuthProvider::load_private_key_from_pem(const std::string& pem_contents
     throw_logged_error("GitHub App PEM private key is empty");
   }
   std::unique_ptr<BIO, decltype(&BIO_free)> bio(
-      BIO_new_mem_buf(pem_contents.data(), static_cast<int>(pem_contents.size())),
-      &BIO_free);
+      BIO_new_mem_buf(pem_contents.data(), static_cast<int>(pem_contents.size())), &BIO_free);
   if (!bio) {
     throw_logged_error("Failed to allocate OpenSSL BIO: " + openssl_last_error());
   }
@@ -271,23 +263,21 @@ bool GitHubAppAuthProvider::supports_mode(AuthMode mode) const noexcept {
   return mode == AuthMode::GitHubApp && private_key_ != nullptr;
 }
 
-std::string GitHubAppAuthProvider::create_app_jwt(
-    std::optional<int64_t> now_epoch_override) const {
+std::string GitHubAppAuthProvider::create_app_jwt(std::optional<int64_t> now_epoch_override) const {
   const int64_t now = now_epoch_override.value_or(current_epoch_seconds());
   const int64_t iat = now - 60;
   const int64_t exp = now + 540;
 
   const std::string header_json = R"({"alg":"RS256","typ":"JWT"})";
-  const std::string payload_json =
-      "{\"iat\":" + std::to_string(iat) +
-      ",\"exp\":" + std::to_string(exp) +
-      ",\"iss\":\"" + escape_json_string(app_id_) + "\"}";
+  const std::string payload_json = "{\"iat\":" + std::to_string(iat) +
+                                   ",\"exp\":" + std::to_string(exp) + ",\"iss\":\"" +
+                                   escape_json_string(app_id_) + "\"}";
 
   const std::string signing_input =
       base64url_encode(header_json) + "." + base64url_encode(payload_json);
 
-  std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> md_ctx(
-      EVP_MD_CTX_new(), &EVP_MD_CTX_free);
+  std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> md_ctx(EVP_MD_CTX_new(),
+                                                                 &EVP_MD_CTX_free);
   if (!md_ctx) {
     throw_logged_error("EVP_MD_CTX_new failed: " + openssl_last_error());
   }
@@ -327,9 +317,8 @@ std::string GitHubAppAuthProvider::fetch_installation_token(int64_t installation
   Logger::debug("[auth] Exchanging App JWT for installation token (installation=" +
                 std::to_string(installation_id) + ")");
   const std::string jwt = create_app_jwt();
-  const std::string url =
-      "https://api.github.com/app/installations/" + std::to_string(installation_id) +
-      "/access_tokens";
+  const std::string url = "https://api.github.com/app/installations/" +
+                          std::to_string(installation_id) + "/access_tokens";
 
   auto [status, body] = exchange_post_fn_(url, jwt, "{}");
   if (status < 200 || status >= 300) {
@@ -356,10 +345,9 @@ std::string GitHubAppAuthProvider::fetch_installation_token(int64_t installation
   return *token;
 }
 
-AuthHeaderResult GitHubAppAuthProvider::get_auth_header(
-    const std::string& repo_full_name,
-    std::optional<AuthMode> preferred_mode,
-    std::optional<int64_t> installation_id) {
+AuthHeaderResult GitHubAppAuthProvider::get_auth_header(const std::string& repo_full_name,
+                                                        std::optional<AuthMode> preferred_mode,
+                                                        std::optional<int64_t> installation_id) {
   if (preferred_mode.has_value() && *preferred_mode != AuthMode::GitHubApp) {
     throw_logged_error("GitHubAppAuthProvider does not support PAT authentication");
   }
@@ -369,8 +357,7 @@ AuthHeaderResult GitHubAppAuthProvider::get_auth_header(
     resolved_id = db_.find_installation_id(repo_full_name);
   }
   if (!resolved_id.has_value()) {
-    throw_logged_error("No GitHub App installation ID found for repository: " +
-                       repo_full_name);
+    throw_logged_error("No GitHub App installation ID found for repository: " + repo_full_name);
   }
 
   const int64_t now = current_epoch_seconds();

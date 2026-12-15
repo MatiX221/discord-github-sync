@@ -50,9 +50,8 @@ private:
       return std::filesystem::path(raw);
     } else if constexpr (std::is_same_v<T, bool>) {
       std::string lower(raw);
-      std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-      });
+      std::transform(lower.begin(), lower.end(), lower.begin(),
+                     [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
       if (lower == "1" || lower == "true" || lower == "yes" || lower == "on") {
         return true;
       }

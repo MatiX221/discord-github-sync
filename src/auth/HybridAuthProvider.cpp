@@ -19,16 +19,14 @@ namespace syncbot {
 HybridAuthProvider::HybridAuthProvider(std::unique_ptr<PatAuthProvider> pat_provider,
                                        std::unique_ptr<GitHubAppAuthProvider> app_provider,
                                        ISyncDatabase& db)
-    : pat_provider_(std::move(pat_provider)),
-      app_provider_(std::move(app_provider)),
-      db_(db) {
+    : pat_provider_(std::move(pat_provider)), app_provider_(std::move(app_provider)), db_(db) {
   if (!pat_provider_ && !app_provider_) {
     Logger::error("[auth] HybridAuthProvider requires at least one auth provider");
     throw std::runtime_error("HybridAuthProvider requires at least one auth provider");
   }
   Logger::info(std::string("[auth] Initialized HybridAuthProvider (pat=") +
-               (pat_provider_ ? "yes" : "no") +
-               ", github_app=" + (app_provider_ ? "yes" : "no") + ")");
+               (pat_provider_ ? "yes" : "no") + ", github_app=" + (app_provider_ ? "yes" : "no") +
+               ")");
 }
 
 bool HybridAuthProvider::supports_mode(AuthMode mode) const noexcept {
@@ -38,22 +36,20 @@ bool HybridAuthProvider::supports_mode(AuthMode mode) const noexcept {
   return pat_provider_ != nullptr && pat_provider_->supports_mode(AuthMode::Pat);
 }
 
-AuthHeaderResult HybridAuthProvider::get_auth_header(
-    const std::string& repo_full_name,
-    std::optional<AuthMode> preferred_mode,
-    std::optional<int64_t> installation_id) {
+AuthHeaderResult HybridAuthProvider::get_auth_header(const std::string& repo_full_name,
+                                                     std::optional<AuthMode> preferred_mode,
+                                                     std::optional<int64_t> installation_id) {
   if (preferred_mode.has_value()) {
     if (*preferred_mode == AuthMode::GitHubApp) {
       if (!app_provider_) {
-        Logger::error("[auth] GitHub App authentication is not configured (repo=" +
-                      repo_full_name + ")");
+        Logger::error("[auth] GitHub App authentication is not configured (repo=" + repo_full_name +
+                      ")");
         throw std::runtime_error("GitHub App authentication is not configured");
       }
       return app_provider_->get_auth_header(repo_full_name, AuthMode::GitHubApp, installation_id);
     }
     if (!pat_provider_) {
-      Logger::error("[auth] PAT authentication is not configured (repo=" +
-                    repo_full_name + ")");
+      Logger::error("[auth] PAT authentication is not configured (repo=" + repo_full_name + ")");
       throw std::runtime_error("PAT authentication is not configured");
     }
     return pat_provider_->get_auth_header(repo_full_name, AuthMode::Pat, installation_id);

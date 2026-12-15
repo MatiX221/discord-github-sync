@@ -12,8 +12,7 @@
 
 namespace syncbot {
 
-PatAuthProvider::PatAuthProvider(std::string pat_token)
-    : pat_token_(std::move(pat_token)) {
+PatAuthProvider::PatAuthProvider(std::string pat_token) : pat_token_(std::move(pat_token)) {
   if (pat_token_.empty()) {
     Logger::warn("[auth] PatAuthProvider initialized with empty PAT token");
   } else {
@@ -25,10 +24,9 @@ bool PatAuthProvider::supports_mode(AuthMode mode) const noexcept {
   return mode == AuthMode::Pat && !pat_token_.empty();
 }
 
-AuthHeaderResult PatAuthProvider::get_auth_header(
-    const std::string& repo_full_name,
-    std::optional<AuthMode> preferred_mode,
-    std::optional<int64_t> /*installation_id*/) {
+AuthHeaderResult PatAuthProvider::get_auth_header(const std::string& repo_full_name,
+                                                  std::optional<AuthMode> preferred_mode,
+                                                  std::optional<int64_t> /*installation_id*/) {
   if (pat_token_.empty()) {
     Logger::error("[auth] PAT authentication requested for " + repo_full_name +
                   " but PAT is not configured");

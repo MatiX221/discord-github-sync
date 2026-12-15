@@ -81,9 +81,7 @@ public:
   PgResultPtr(const PgResultPtr&) = delete;
   PgResultPtr& operator=(const PgResultPtr&) = delete;
 
-  PgResultPtr(PgResultPtr&& other) noexcept : res_(other.res_) {
-    other.res_ = nullptr;
-  }
+  PgResultPtr(PgResultPtr&& other) noexcept : res_(other.res_) { other.res_ = nullptr; }
   PgResultPtr& operator=(PgResultPtr&& other) noexcept {
     if (this != &other) {
       if (res_) {
@@ -169,8 +167,7 @@ public:
     }
     const ExecStatusType st = PQresultStatus(res.get());
     if (st != PGRES_COMMAND_OK && st != PGRES_TUPLES_OK) {
-      throw_pg_error(std::string("PostgreSQL query failed: ") +
-                     PQresultErrorMessage(res.get()));
+      throw_pg_error(std::string("PostgreSQL query failed: ") + PQresultErrorMessage(res.get()));
     }
     return res;
   }
@@ -272,8 +269,7 @@ PostgresConnectionConfig parse_postgres_uri(const std::string& uri) {
     scheme = "postgresql://";
     sv.remove_prefix(13);
   } else {
-    throw_pg_error(
-        "Invalid PostgreSQL URI scheme (expected postgres:// or postgresql://)");
+    throw_pg_error("Invalid PostgreSQL URI scheme (expected postgres:// or postgresql://)");
   }
 
   if (const auto frag = sv.find('#'); frag != std::string_view::npos) {
@@ -288,8 +284,7 @@ PostgresConnectionConfig parse_postgres_uri(const std::string& uri) {
 
   const auto slash = sv.find('/');
   if (slash == std::string_view::npos) {
-    throw_pg_error(
-        "PostgreSQL URI must include a database name (postgresql://.../database)");
+    throw_pg_error("PostgreSQL URI must include a database name (postgresql://.../database)");
   }
   const std::string_view authority = sv.substr(0, slash);
   const std::string_view db_part = sv.substr(slash + 1);
@@ -362,8 +357,7 @@ PostgresConnectionConfig parse_postgres_uri(const std::string& uri) {
       const auto eq = pair.find('=');
       const std::string key =
           to_lower_ascii(eq == std::string_view::npos ? pair : pair.substr(0, eq));
-      const std::string val =
-          eq == std::string_view::npos ? "" : url_decode(pair.substr(eq + 1));
+      const std::string val = eq == std::string_view::npos ? "" : url_decode(pair.substr(eq + 1));
       if (key == "sslmode" || key == "ssl-mode" || key == "ssl_mode") {
         cfg.ssl_mode = to_lower_ascii(val);
       } else if (key == "connect_timeout" || key == "connect-timeout") {
@@ -395,7 +389,8 @@ PostgresConnectionConfig parse_postgres_uri(const std::string& uri) {
 }
 
 PostgresSyncDatabase::PostgresSyncDatabase(std::string uri)
-    : config_(parse_postgres_uri(uri)), impl_(std::make_unique<Impl>()) {}
+    : config_(parse_postgres_uri(uri)), impl_(std::make_unique<Impl>()) {
+}
 
 PostgresSyncDatabase::~PostgresSyncDatabase() {
   shutdown();
@@ -876,9 +871,7 @@ void PostgresSyncDatabase::update(const SyncedMessage& message) {
   )sql");
 }
 
-void PostgresSyncDatabase::update_job_retry(int64_t job_id,
-                                            int attempts,
-                                            int64_t next_run_at,
+void PostgresSyncDatabase::update_job_retry(int64_t job_id, int attempts, int64_t next_run_at,
                                             const std::string& last_error) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_connected();
@@ -939,9 +932,8 @@ std::optional<int64_t> PostgresSyncDatabase::find_installation_id(
   return std::nullopt;
 }
 
-std::optional<RepoBinding> PostgresSyncDatabase::find_binding(
-    uint64_t guild_id,
-    const std::string& repo_full_name) {
+std::optional<RepoBinding> PostgresSyncDatabase::find_binding(uint64_t guild_id,
+                                                              const std::string& repo_full_name) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_connected();
 
@@ -1023,8 +1015,8 @@ std::vector<uint64_t> PostgresSyncDatabase::list_bound_guilds() {
   ensure_connected();
 
   PgParams p;
-  const PgResultPtr res = p.exec(
-      impl_->conn, "SELECT DISTINCT guild_id FROM channel_routes WHERE enabled = 1");
+  const PgResultPtr res =
+      p.exec(impl_->conn, "SELECT DISTINCT guild_id FROM channel_routes WHERE enabled = 1");
   std::vector<uint64_t> out;
   out.reserve(static_cast<std::size_t>(res.rows()));
   for (int i = 0; i < res.rows(); ++i) {
@@ -1034,8 +1026,7 @@ std::vector<uint64_t> PostgresSyncDatabase::list_bound_guilds() {
 }
 
 std::vector<ChannelRoute> PostgresSyncDatabase::find_active_routes(
-    const std::string& repo_full_name,
-    EntityType type) {
+    const std::string& repo_full_name, EntityType type) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_connected();
 
@@ -1113,9 +1104,7 @@ std::optional<SyncedThread> PostgresSyncDatabase::find_thread_by_id(uint64_t thr
 }
 
 std::optional<SyncedThread> PostgresSyncDatabase::find_thread_by_issue(
-    const std::string& repo_full_name,
-    int number,
-    uint64_t forum_channel_id) {
+    const std::string& repo_full_name, int number, uint64_t forum_channel_id) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_connected();
 
@@ -1136,8 +1125,7 @@ std::optional<SyncedThread> PostgresSyncDatabase::find_thread_by_issue(
 }
 
 std::vector<SyncedThread> PostgresSyncDatabase::find_threads_by_issue(
-    const std::string& repo_full_name,
-    int number) {
+    const std::string& repo_full_name, int number) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_connected();
 
@@ -1158,8 +1146,7 @@ std::vector<SyncedThread> PostgresSyncDatabase::find_threads_by_issue(
   return out;
 }
 
-std::vector<SyncedThread> PostgresSyncDatabase::find_threads_by_forum(
-    uint64_t forum_channel_id) {
+std::vector<SyncedThread> PostgresSyncDatabase::find_threads_by_forum(uint64_t forum_channel_id) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_connected();
 
@@ -1262,8 +1249,7 @@ std::optional<SyncedMessage> PostgresSyncDatabase::find_message_by_discord_id(
 }
 
 std::optional<SyncedMessage> PostgresSyncDatabase::find_message_by_github_id(
-    uint64_t thread_id,
-    int64_t github_comment_id) {
+    uint64_t thread_id, int64_t github_comment_id) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_connected();
 
@@ -1322,8 +1308,7 @@ std::optional<SyncedMessage> PostgresSyncDatabase::find_starter_message(uint64_t
   return std::nullopt;
 }
 
-std::optional<ForumWebhook> PostgresSyncDatabase::find_forum_webhook(
-    uint64_t forum_channel_id) {
+std::optional<ForumWebhook> PostgresSyncDatabase::find_forum_webhook(uint64_t forum_channel_id) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_connected();
 
@@ -1349,9 +1334,8 @@ void PostgresSyncDatabase::delete_forum_webhook(uint64_t forum_channel_id) {
   p.exec(impl_->conn, "DELETE FROM forum_webhooks WHERE forum_channel_id = $1");
 }
 
-std::optional<uint64_t> PostgresSyncDatabase::find_discord_tag(
-    uint64_t forum_channel_id,
-    const std::string& github_label) {
+std::optional<uint64_t> PostgresSyncDatabase::find_discord_tag(uint64_t forum_channel_id,
+                                                               const std::string& github_label) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_connected();
 
@@ -1389,8 +1373,8 @@ std::optional<std::string> PostgresSyncDatabase::find_github_label(uint64_t foru
 }
 
 void PostgresSyncDatabase::upsert_tag_mapping(uint64_t forum_channel_id,
-                                                const std::string& github_label,
-                                                uint64_t discord_tag_id) {
+                                              const std::string& github_label,
+                                              uint64_t discord_tag_id) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_connected();
 
@@ -1445,8 +1429,7 @@ void PostgresSyncDatabase::save_pending_verification(const PendingVerification& 
 }
 
 std::optional<PendingVerification> PostgresSyncDatabase::consume_pending_verification(
-    const std::string& nonce,
-    int64_t now_epoch_sec) {
+    const std::string& nonce, int64_t now_epoch_sec) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_connected();
 
@@ -1498,7 +1481,8 @@ std::optional<PendingVerification> PostgresSyncDatabase::consume_pending_verific
     }
     throw;
   } catch (...) {
-    Logger::error("[postgres] consume_pending_verification failed with unknown error; rolling back");
+    Logger::error(
+        "[postgres] consume_pending_verification failed with unknown error; rolling back");
     try {
       exec_sql("ROLLBACK");
     } catch (const std::exception& rb_ex) {
@@ -1534,8 +1518,7 @@ void PostgresSyncDatabase::upsert_linked_user(const LinkedGitHubUser& user) {
   )sql");
 }
 
-std::optional<LinkedGitHubUser> PostgresSyncDatabase::find_linked_user(
-    uint64_t discord_user_id) {
+std::optional<LinkedGitHubUser> PostgresSyncDatabase::find_linked_user(uint64_t discord_user_id) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_connected();
 
@@ -1575,8 +1558,7 @@ int64_t PostgresSyncDatabase::get_repo_sync_checkpoint(const std::string& repo_f
   PgParams p;
   p.add_text(repo_full_name);
   const PgResultPtr res = p.exec(
-      impl_->conn,
-      "SELECT last_github_synced_at FROM sync_checkpoints WHERE repo_full_name = $1");
+      impl_->conn, "SELECT last_github_synced_at FROM sync_checkpoints WHERE repo_full_name = $1");
   if (res.rows() > 0) {
     return res.col_int64(0, 0);
   }
@@ -1617,8 +1599,7 @@ void PostgresSyncDatabase::delete_message(uint64_t discord_msg_id) {
   p.exec(impl_->conn, "DELETE FROM synced_messages WHERE discord_message_id = $1");
 }
 
-void PostgresSyncDatabase::delete_route(uint64_t guild_id,
-                                        const std::string& repo_full_name,
+void PostgresSyncDatabase::delete_route(uint64_t guild_id, const std::string& repo_full_name,
                                         std::optional<EntityType> type) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_connected();
@@ -1668,7 +1649,7 @@ void PostgresSyncDatabase::delete_binding_if_unused(uint64_t guild_id,
 }
 
 std::optional<OutboxJob> PostgresSyncDatabase::claim_next_ready_job(int64_t now_epoch_sec,
-                                                                      int max_attempts) {
+                                                                    int max_attempts) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_connected();
 
@@ -1775,8 +1756,7 @@ void PostgresSyncDatabase::upsert_role_permission(const RolePermissionRule& rule
   )sql");
 }
 
-void PostgresSyncDatabase::delete_role_permission(uint64_t guild_id,
-                                                  uint64_t role_id,
+void PostgresSyncDatabase::delete_role_permission(uint64_t guild_id, uint64_t role_id,
                                                   const std::string& repo_full_name) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_connected();

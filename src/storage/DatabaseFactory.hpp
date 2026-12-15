@@ -16,4 +16,3 @@ public:
 }  // namespace syncbot
 
 #endif  // SYNCBOT_STORAGE_DATABASE_FACTORY_HPP
-

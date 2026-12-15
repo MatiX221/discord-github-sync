@@ -31,14 +31,9 @@ std::string WebhookSignature::compute_hmac_sha256_hex(std::string_view secret,
   unsigned char digest[EVP_MAX_MD_SIZE] = {};
   unsigned int digest_len = 0;
 
-  unsigned char* res = HMAC(
-      EVP_sha256(),
-      secret.data(),
-      static_cast<int>(secret.size()),
-      reinterpret_cast<const unsigned char*>(payload.data()),
-      payload.size(),
-      digest,
-      &digest_len);
+  unsigned char* res = HMAC(EVP_sha256(), secret.data(), static_cast<int>(secret.size()),
+                            reinterpret_cast<const unsigned char*>(payload.data()), payload.size(),
+                            digest, &digest_len);
   if (res == nullptr || digest_len == 0) {
     throw std::runtime_error("OpenSSL HMAC-SHA256 computation failed");
   }
@@ -53,8 +48,7 @@ std::string WebhookSignature::compute_hmac_sha256_hex(std::string_view secret,
   return hex;
 }
 
-bool WebhookSignature::verify_sha256(std::string_view secret,
-                                     std::string_view payload,
+bool WebhookSignature::verify_sha256(std::string_view secret, std::string_view payload,
                                      std::string_view signature_header) {
   if (secret.empty() || signature_header.size() <= kSha256Prefix.size()) {
     return false;

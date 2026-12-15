@@ -187,7 +187,8 @@ std::string trim_whitespace(std::string_view sv) {
     ++s;
   }
   std::size_t e = sv.size();
-  while (e > s && (sv[e - 1] == ' ' || sv[e - 1] == '\t' || sv[e - 1] == '\r' || sv[e - 1] == '\n')) {
+  while (e > s &&
+         (sv[e - 1] == ' ' || sv[e - 1] == '\t' || sv[e - 1] == '\r' || sv[e - 1] == '\n')) {
     --e;
   }
   return std::string(sv.substr(s, e - s));
@@ -281,7 +282,8 @@ std::optional<ImageMatch> match_github_image_at(std::string_view rest,
       const std::size_t close_paren = rest.find(')', close_bracket + 2);
       if (close_paren != std::string_view::npos &&
           (nl == std::string_view::npos || close_paren < nl)) {
-        std::string_view raw_url = rest.substr(close_bracket + 2, close_paren - (close_bracket + 2));
+        std::string_view raw_url =
+            rest.substr(close_bracket + 2, close_paren - (close_bracket + 2));
         // Strip optional title after whitespace inside ![](url "title")
         const std::size_t sp = raw_url.find(' ');
         if (sp != std::string_view::npos) {
@@ -297,8 +299,7 @@ std::optional<ImageMatch> match_github_image_at(std::string_view rest,
   return std::nullopt;
 }
 
-std::string translate_github_prose(std::string_view text,
-                                   const GitHubToDiscordContext& ctx,
+std::string translate_github_prose(std::string_view text, const GitHubToDiscordContext& ctx,
                                    bool inline_image_urls = true) {
   std::string stage;
   stage.reserve(text.size());
@@ -327,8 +328,7 @@ std::string translate_github_prose(std::string_view text,
         continue;
       }
     }
-    if (starts_with_icase(text.substr(i), "<br/>") ||
-        starts_with_icase(text.substr(i), "<br />") ||
+    if (starts_with_icase(text.substr(i), "<br/>") || starts_with_icase(text.substr(i), "<br />") ||
         starts_with_icase(text.substr(i), "<br>")) {
       std::size_t gt = text.find('>', i);
       stage.push_back('\n');
@@ -396,8 +396,7 @@ std::string translate_github_prose(std::string_view text,
       }
     }
 
-    if (!ctx.repo_full_name.empty() && stage[i] == '[' &&
-        (i == 0 || stage[i - 1] != '!')) {
+    if (!ctx.repo_full_name.empty() && stage[i] == '[' && (i == 0 || stage[i - 1] != '!')) {
       std::size_t close_bracket = stage.find("](", i + 1);
       if (close_bracket != std::string::npos) {
         std::size_t close_paren = stage.find(')', close_bracket + 2);
@@ -408,8 +407,8 @@ std::string translate_github_prose(std::string_view text,
               std::string_view(stage).substr(i + 1, close_bracket - (i + 1));
           std::string_view url =
               std::string_view(stage).substr(close_bracket + 2, close_paren - (close_bracket + 2));
-          if (!url.empty() && url.find("://") == std::string_view::npos &&
-              !starts_with(url, "#") && !starts_with(url, "mailto:")) {
+          if (!url.empty() && url.find("://") == std::string_view::npos && !starts_with(url, "#") &&
+              !starts_with(url, "mailto:")) {
             while (starts_with(url, "./")) {
               url.remove_prefix(2);
             }
@@ -452,8 +451,7 @@ FenceState update_fence_state(FenceState state, std::string_view chunk) {
       if (!state.in_fence) {
         state.in_fence = true;
         state.lang = std::string(line.substr(3));
-        while (!state.lang.empty() &&
-               (state.lang.back() == '\r' || state.lang.back() == ' ')) {
+        while (!state.lang.empty() && (state.lang.back() == '\r' || state.lang.back() == ' ')) {
           state.lang.pop_back();
         }
       } else {
@@ -521,9 +519,7 @@ std::string MarkdownTranslator::github_to_discord(std::string_view markdown,
 }
 
 std::vector<DiscordMessageSegment> MarkdownTranslator::split_github_to_discord_segments(
-    std::string_view markdown,
-    const GitHubToDiscordContext& ctx,
-    std::size_t max_len) {
+    std::string_view markdown, const GitHubToDiscordContext& ctx, std::size_t max_len) {
   struct RawPiece {
     bool is_image = false;
     std::string value;
@@ -595,7 +591,7 @@ std::vector<DiscordMessageSegment> MarkdownTranslator::split_github_to_discord_s
 }
 
 std::vector<std::string> MarkdownTranslator::split_for_discord(std::string_view text,
-                                                                 std::size_t max_len) {
+                                                               std::size_t max_len) {
   if (max_len < 64) {
     max_len = 64;
   }
@@ -667,8 +663,9 @@ std::string MarkdownTranslator::truncate_for_discord(std::string_view text,
   }
 
   const std::size_t fence_close_reserve = 4;
-  const std::size_t limit =
-      (max_len > suffix.size() + fence_close_reserve) ? (max_len - suffix.size() - fence_close_reserve) : 32;
+  const std::size_t limit = (max_len > suffix.size() + fence_close_reserve)
+                                ? (max_len - suffix.size() - fence_close_reserve)
+                                : 32;
 
   std::size_t cut = std::min(limit, text.size());
   std::size_t nl = text.rfind('\n', cut);
@@ -690,8 +687,7 @@ std::string MarkdownTranslator::truncate_for_discord(std::string_view text,
   return out;
 }
 
-std::string MarkdownTranslator::format_reply_quote(std::string_view author,
-                                                   std::string_view body,
+std::string MarkdownTranslator::format_reply_quote(std::string_view author, std::string_view body,
                                                    std::size_t max_chars) {
   std::string normalized;
   normalized.reserve(body.size());

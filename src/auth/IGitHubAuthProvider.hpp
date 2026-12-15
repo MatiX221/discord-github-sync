@@ -17,9 +17,7 @@ struct AuthHeaderResult {
 };
 
 using TokenExchangePostFn = std::function<std::pair<int, std::string>(
-    const std::string& url,
-    const std::string& bearer_jwt,
-    const std::string& body)>;
+    const std::string& url, const std::string& bearer_jwt, const std::string& body)>;
 
 class IGitHubAuthProvider {
 public:
@@ -28,8 +26,7 @@ public:
   virtual bool supports_mode(AuthMode mode) const noexcept = 0;
 
   virtual AuthHeaderResult get_auth_header(
-      const std::string& repo_full_name,
-      std::optional<AuthMode> preferred_mode = std::nullopt,
+      const std::string& repo_full_name, std::optional<AuthMode> preferred_mode = std::nullopt,
       std::optional<int64_t> installation_id = std::nullopt) = 0;
 };
 

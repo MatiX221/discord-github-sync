@@ -47,8 +47,8 @@ void test_resolution_and_overrides() {
   std::vector<syncbot::RolePermissionRule> empty_rules;
 
   // Baseline @everyone permissions with no rules.
-  const uint32_t baseline = syncbot::resolve_effective_permissions(
-      kGuildId, {}, false, "owner/repo", empty_rules);
+  const uint32_t baseline =
+      syncbot::resolve_effective_permissions(kGuildId, {}, false, "owner/repo", empty_rules);
   assert(baseline == syncbot::kDefaultEveryonePermsMask);
   assert(syncbot::has_bot_perm(baseline, syncbot::BotPerm::CreateIssues));
   assert(syncbot::has_bot_perm(baseline, syncbot::BotPerm::SyncComments));
@@ -108,8 +108,8 @@ void test_resolution_and_overrides() {
                                                 rules) == syncbot::kAllBotPermsMask);
 
   // Verified user overrides @everyone deny.
-  const uint32_t verified_mask =
-      syncbot::resolve_effective_permissions(kGuildId, {kVerifiedRole}, false, "owner/repo-b", rules);
+  const uint32_t verified_mask = syncbot::resolve_effective_permissions(
+      kGuildId, {kVerifiedRole}, false, "owner/repo-b", rules);
   assert(syncbot::has_bot_perm(verified_mask, syncbot::BotPerm::CreateIssues));
   assert(syncbot::has_bot_perm(verified_mask, syncbot::BotPerm::SyncComments));
   assert(!syncbot::has_bot_perm(verified_mask, syncbot::BotPerm::TriageAny));
@@ -122,16 +122,16 @@ void test_resolution_and_overrides() {
   assert(syncbot::has_bot_perm(muted_mask, syncbot::BotPerm::TriageOwn));
 
   // Mod on repo-a (case-insensitive check) inherits TriageAny + repo Import, denies SyncComments.
-  const uint32_t mod_repo_a = syncbot::resolve_effective_permissions(
-      kGuildId, {kModRole}, false, "Owner/Repo-A", rules);
+  const uint32_t mod_repo_a =
+      syncbot::resolve_effective_permissions(kGuildId, {kModRole}, false, "Owner/Repo-A", rules);
   assert(syncbot::has_bot_perm(mod_repo_a, syncbot::BotPerm::TriageAny));
   assert(syncbot::has_bot_perm(mod_repo_a, syncbot::BotPerm::Import));
   assert(!syncbot::has_bot_perm(mod_repo_a, syncbot::BotPerm::SyncComments));
   assert(!syncbot::has_bot_perm(mod_repo_a, syncbot::BotPerm::ManageBindings));
 
   // Mod on repo-b does NOT get repo-a's Import override or SyncComments deny.
-  const uint32_t mod_repo_b = syncbot::resolve_effective_permissions(
-      kGuildId, {kModRole}, false, "owner/repo-b", rules);
+  const uint32_t mod_repo_b =
+      syncbot::resolve_effective_permissions(kGuildId, {kModRole}, false, "owner/repo-b", rules);
   assert(!syncbot::has_bot_perm(mod_repo_b, syncbot::BotPerm::Import));
   assert(syncbot::has_bot_perm(mod_repo_b, syncbot::BotPerm::SyncComments));
 }
@@ -161,8 +161,7 @@ void test_inspect_single_role() {
     rules.push_back(r);
   }
 
-  const auto ev_flags =
-      syncbot::inspect_single_role_permissions(kGuildId, kGuildId, "", rules);
+  const auto ev_flags = syncbot::inspect_single_role_permissions(kGuildId, kGuildId, "", rules);
   assert(ev_flags.size() == 7);
   for (const auto& f : ev_flags) {
     if (f.perm == syncbot::BotPerm::CreateIssues) {

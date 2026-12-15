@@ -26,15 +26,14 @@ constexpr uint32_t perm_bit(BotPerm p) noexcept {
 }
 
 constexpr uint32_t kAllBotPermsMask =
-    perm_bit(BotPerm::ManageBindings) | perm_bit(BotPerm::Import) |
-    perm_bit(BotPerm::ViewStatus) | perm_bit(BotPerm::TriageAny) |
-    perm_bit(BotPerm::TriageOwn) | perm_bit(BotPerm::CreateIssues) |
+    perm_bit(BotPerm::ManageBindings) | perm_bit(BotPerm::Import) | perm_bit(BotPerm::ViewStatus) |
+    perm_bit(BotPerm::TriageAny) | perm_bit(BotPerm::TriageOwn) | perm_bit(BotPerm::CreateIssues) |
     perm_bit(BotPerm::SyncComments);
 
 // Default permissions applied to @everyone when no explicit overrides exist.
-constexpr uint32_t kDefaultEveryonePermsMask =
-    perm_bit(BotPerm::TriageOwn) | perm_bit(BotPerm::CreateIssues) |
-    perm_bit(BotPerm::SyncComments);
+constexpr uint32_t kDefaultEveryonePermsMask = perm_bit(BotPerm::TriageOwn) |
+                                               perm_bit(BotPerm::CreateIssues) |
+                                               perm_bit(BotPerm::SyncComments);
 
 struct BotPermDescriptor {
   BotPerm perm;
@@ -44,8 +43,8 @@ struct BotPermDescriptor {
 
 struct RolePermissionRule {
   uint64_t guild_id = 0;
-  uint64_t role_id = 0;       // guild_id represents @everyone
-  std::string repo_full_name; // empty = server-wide, "owner/repo" = repo override
+  uint64_t role_id = 0;        // guild_id represents @everyone
+  std::string repo_full_name;  // empty = server-wide, "owner/repo" = repo override
   uint32_t allow_mask = 0;
   uint32_t deny_mask = 0;
   int64_t updated_at = 0;
@@ -68,16 +67,13 @@ std::string detect_role_preset_name(uint32_t allow_mask, uint32_t deny_mask);
 
 uint32_t resolve_effective_permissions(uint64_t guild_id,
                                        const std::vector<uint64_t>& member_role_ids,
-                                       bool is_guild_admin,
-                                       const std::string& repo_full_name,
+                                       bool is_guild_admin, const std::string& repo_full_name,
                                        const std::vector<RolePermissionRule>& guild_rules);
 
 bool has_bot_perm(uint32_t mask, BotPerm perm) noexcept;
 
 std::vector<RoleFlagState> inspect_single_role_permissions(
-    uint64_t guild_id,
-    uint64_t role_id,
-    const std::string& repo_full_name,
+    uint64_t guild_id, uint64_t role_id, const std::string& repo_full_name,
     const std::vector<RolePermissionRule>& guild_rules);
 
 }  // namespace syncbot

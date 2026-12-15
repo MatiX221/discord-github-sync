@@ -121,113 +121,81 @@ public:
                               std::optional<int64_t> installation_id = std::nullopt);
 
   GitHubIssueCreateResult create_issue(
-      const std::string& repo_full_name,
-      const std::string& title,
-      const std::string& body,
-      const std::vector<std::string>& labels,
-      std::optional<AuthMode> mode,
+      const std::string& repo_full_name, const std::string& title, const std::string& body,
+      const std::vector<std::string>& labels, std::optional<AuthMode> mode,
       std::optional<int64_t> installation_id,
       const std::optional<std::string>& user_token_override = std::nullopt);
 
-  GitHubHttpResult edit_issue(
-      const std::string& repo_full_name,
-      int number,
-      const std::optional<std::string>& title,
-      const std::optional<std::string>& body,
-      std::optional<AuthMode> mode,
-      std::optional<int64_t> installation_id,
-      const std::optional<std::string>& user_token_override = std::nullopt);
+  GitHubHttpResult edit_issue(const std::string& repo_full_name, int number,
+                              const std::optional<std::string>& title,
+                              const std::optional<std::string>& body, std::optional<AuthMode> mode,
+                              std::optional<int64_t> installation_id,
+                              const std::optional<std::string>& user_token_override = std::nullopt);
 
   GitHubHttpResult set_issue_state(
-      const std::string& repo_full_name,
-      int number,
-      IssueState state,
-      const std::optional<std::string>& state_reason,
-      std::optional<AuthMode> mode,
+      const std::string& repo_full_name, int number, IssueState state,
+      const std::optional<std::string>& state_reason, std::optional<AuthMode> mode,
       std::optional<int64_t> installation_id,
       const std::optional<std::string>& user_token_override = std::nullopt);
 
-  GitHubHttpResult set_issue_labels(const std::string& repo_full_name,
-                                    int number,
+  GitHubHttpResult set_issue_labels(const std::string& repo_full_name, int number,
                                     const std::vector<std::string>& labels,
                                     std::optional<AuthMode> mode,
                                     std::optional<int64_t> installation_id);
 
   std::optional<std::vector<std::string>> get_issue_labels(const std::string& repo_full_name,
-                                                           int number,
-                                                           std::optional<AuthMode> mode,
+                                                           int number, std::optional<AuthMode> mode,
                                                            std::optional<int64_t> installation_id);
 
-  std::optional<int> find_duplicate_canonical_issue(const std::string& repo_full_name,
-                                                    int number,
+  std::optional<int> find_duplicate_canonical_issue(const std::string& repo_full_name, int number,
                                                     std::optional<AuthMode> mode,
                                                     std::optional<int64_t> installation_id);
 
   std::optional<GitHubPullRequestMergeInfo> get_pull_request_merge_info(
-      const std::string& repo_full_name,
-      int number,
-      std::optional<AuthMode> mode,
+      const std::string& repo_full_name, int number, std::optional<AuthMode> mode,
       std::optional<int64_t> installation_id);
 
   GitHubCompareResult compare_commits(const std::string& repo_full_name,
-                                      const std::string& before_ref,
-                                      const std::string& after_ref,
+                                      const std::string& before_ref, const std::string& after_ref,
                                       std::optional<AuthMode> mode,
                                       std::optional<int64_t> installation_id);
 
   GitHubCommentCreateResult create_comment(
-      const std::string& repo_full_name,
-      int number,
-      const std::string& body,
-      std::optional<AuthMode> mode,
-      std::optional<int64_t> installation_id,
+      const std::string& repo_full_name, int number, const std::string& body,
+      std::optional<AuthMode> mode, std::optional<int64_t> installation_id,
       const std::optional<std::string>& user_token_override = std::nullopt);
 
   GitHubHttpResult edit_comment(
-      const std::string& repo_full_name,
-      int64_t comment_id,
-      const std::string& body,
-      std::optional<AuthMode> mode,
-      std::optional<int64_t> installation_id,
+      const std::string& repo_full_name, int64_t comment_id, const std::string& body,
+      std::optional<AuthMode> mode, std::optional<int64_t> installation_id,
       const std::optional<std::string>& user_token_override = std::nullopt);
 
   GitHubHttpResult delete_comment(
-      const std::string& repo_full_name,
-      int64_t comment_id,
-      std::optional<AuthMode> mode,
+      const std::string& repo_full_name, int64_t comment_id, std::optional<AuthMode> mode,
       std::optional<int64_t> installation_id,
       const std::optional<std::string>& user_token_override = std::nullopt);
 
-  std::optional<GitHubIssueSummary> get_issue(const std::string& repo_full_name,
-                                              int number,
+  std::optional<GitHubIssueSummary> get_issue(const std::string& repo_full_name, int number,
                                               std::optional<AuthMode> mode,
                                               std::optional<int64_t> installation_id,
                                               bool* not_found_out = nullptr);
 
   std::vector<GitHubIssueSummary> list_issues(const std::string& repo_full_name,
-                                              const std::string& state,
-                                              int limit,
+                                              const std::string& state, int limit,
                                               std::optional<AuthMode> mode,
                                               std::optional<int64_t> installation_id);
 
   std::vector<GitHubCommentSummary> list_issue_comments(const std::string& repo_full_name,
-                                                          int number,
-                                                          std::optional<AuthMode> mode,
-                                                          std::optional<int64_t> installation_id);
+                                                        int number, std::optional<AuthMode> mode,
+                                                        std::optional<int64_t> installation_id);
 
   std::optional<std::vector<GitHubIssueSummary>> list_issues_since(
-      const std::string& repo_full_name,
-      const std::string& since_iso,
-      std::optional<AuthMode> mode,
-      std::optional<int64_t> installation_id,
-      int max_pages = 10);
+      const std::string& repo_full_name, const std::string& since_iso, std::optional<AuthMode> mode,
+      std::optional<int64_t> installation_id, int max_pages = 10);
 
   std::optional<std::vector<GitHubCommentSummary>> list_repo_comments_since(
-      const std::string& repo_full_name,
-      const std::string& since_iso,
-      std::optional<AuthMode> mode,
-      std::optional<int64_t> installation_id,
-      int max_pages = 10);
+      const std::string& repo_full_name, const std::string& since_iso, std::optional<AuthMode> mode,
+      std::optional<int64_t> installation_id, int max_pages = 10);
 
   // OAuth helpers for GitHub App /bind verification and /link user attribution
   std::optional<std::string> exchange_oauth_code(const std::string& client_id,
@@ -250,18 +218,13 @@ public:
                                   const std::string& repo_full_name);
 
 private:
-  GitHubHttpResult request_raw(const std::string& url,
-                               dpp::http_method method,
+  GitHubHttpResult request_raw(const std::string& url, dpp::http_method method,
                                const std::string& body,
                                const std::multimap<std::string, std::string>& headers);
 
   GitHubHttpResult request_authed(
-      const std::string& repo_full_name,
-      const std::string& path,
-      dpp::http_method method,
-      const std::string& body,
-      std::optional<AuthMode> mode,
-      std::optional<int64_t> installation_id,
+      const std::string& repo_full_name, const std::string& path, dpp::http_method method,
+      const std::string& body, std::optional<AuthMode> mode, std::optional<int64_t> installation_id,
       const std::optional<std::string>& user_token_override = std::nullopt);
 
   dpp::cluster& cluster_;

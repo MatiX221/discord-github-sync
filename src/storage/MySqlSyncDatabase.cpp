@@ -44,9 +44,8 @@ namespace {
 
 std::string to_lower_ascii(std::string_view sv) {
   std::string out(sv);
-  std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) {
-    return static_cast<char>(std::tolower(c));
-  });
+  std::transform(out.begin(), out.end(), out.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
   return out;
 }
 
@@ -90,27 +89,26 @@ bool is_integer_field(enum_field_types t) {
 class MySqlRow {
 public:
   explicit MySqlRow(std::size_t ncols)
-      : is_nulls(ncols, 1), is_int_col(ncols, false), is_unsigned_col(ncols, false),
-        int_vals(ncols, 0), uint_vals(ncols, 0), str_vals(ncols) {}
+      : is_nulls(ncols, 1),
+        is_int_col(ncols, false),
+        is_unsigned_col(ncols, false),
+        int_vals(ncols, 0),
+        uint_vals(ncols, 0),
+        str_vals(ncols) {}
 
-  bool col_is_null(std::size_t idx) const {
-    return idx >= is_nulls.size() || is_nulls[idx] != 0;
-  }
+  bool col_is_null(std::size_t idx) const { return idx >= is_nulls.size() || is_nulls[idx] != 0; }
 
   std::string col_text(std::size_t idx) const {
     if (col_is_null(idx)) {
       return "";
     }
     if (is_int_col[idx]) {
-      return is_unsigned_col[idx] ? std::to_string(uint_vals[idx])
-                                  : std::to_string(int_vals[idx]);
+      return is_unsigned_col[idx] ? std::to_string(uint_vals[idx]) : std::to_string(int_vals[idx]);
     }
     return str_vals[idx];
   }
 
-  int col_int(std::size_t idx) const {
-    return static_cast<int>(col_int64(idx));
-  }
+  int col_int(std::size_t idx) const { return static_cast<int>(col_int64(idx)); }
 
   int64_t col_int64(std::size_t idx) const {
     if (col_is_null(idx)) {
@@ -208,9 +206,7 @@ public:
     slot.is_null = 1;
   }
 
-  void step_done() {
-    execute();
-  }
+  void step_done() { execute(); }
 
   int64_t step_insert_id() {
     execute();
@@ -231,8 +227,7 @@ public:
 
     result_meta_ = mysql_stmt_result_metadata(stmt_);
     if (!result_meta_) {
-      throw_mysql_error(std::string("MySQL result_metadata failed: ") +
-                        mysql_stmt_error(stmt_));
+      throw_mysql_error(std::string("MySQL result_metadata failed: ") + mysql_stmt_error(stmt_));
     }
     MYSQL_FIELD* fields = mysql_fetch_fields(result_meta_);
 
@@ -257,7 +252,8 @@ public:
         unsigned_cols[i] = is_uns;
         out_binds[i].buffer_type = MYSQL_TYPE_LONGLONG;
         out_binds[i].is_unsigned = is_uns ? 1 : 0;
-        out_binds[i].buffer = is_uns ? static_cast<void*>(&uvals[i]) : static_cast<void*>(&svals[i]);
+        out_binds[i].buffer =
+            is_uns ? static_cast<void*>(&uvals[i]) : static_cast<void*>(&svals[i]);
         out_binds[i].buffer_length = sizeof(long long);
       } else {
         out_binds[i].buffer_type = MYSQL_TYPE_STRING;
@@ -277,8 +273,7 @@ public:
         break;
       }
       if (rc != 0 && rc != MYSQL_DATA_TRUNCATED) {
-        throw_mysql_error(std::string("MySQL stmt_fetch failed: ") +
-                          mysql_stmt_error(stmt_));
+        throw_mysql_error(std::string("MySQL stmt_fetch failed: ") + mysql_stmt_error(stmt_));
       }
 
       MySqlRow row(ncols);
@@ -306,8 +301,7 @@ public:
           col_bind.is_null = &fetched_null;
           col_bind.error = &fetched_err;
           if (mysql_stmt_fetch_column(stmt_, &col_bind, i, 0) != 0) {
-            throw_mysql_error(std::string("MySQL fetch_column failed: ") +
-                              mysql_stmt_error(stmt_));
+            throw_mysql_error(std::string("MySQL fetch_column failed: ") + mysql_stmt_error(stmt_));
           }
           if (fetched_len < row.str_vals[i].size()) {
             row.str_vals[i].resize(fetched_len);
@@ -578,8 +572,7 @@ MySqlConnectionConfig parse_mysql_uri(const std::string& uri) {
       const auto eq = pair.find('=');
       const std::string key =
           to_lower_ascii(eq == std::string_view::npos ? pair : pair.substr(0, eq));
-      const std::string val =
-          eq == std::string_view::npos ? "" : url_decode(pair.substr(eq + 1));
+      const std::string val = eq == std::string_view::npos ? "" : url_decode(pair.substr(eq + 1));
       if (key == "ssl-mode" || key == "ssl_mode" || key == "ssl") {
         cfg.ssl_mode = to_lower_ascii(val);
       } else if (key == "ssl-ca" || key == "ssl_ca" || key == "ca") {
@@ -602,7 +595,8 @@ MySqlConnectionConfig parse_mysql_uri(const std::string& uri) {
 }
 
 MySqlSyncDatabase::MySqlSyncDatabase(std::string uri)
-    : config_(parse_mysql_uri(uri)), impl_(std::make_unique<Impl>()) {}
+    : config_(parse_mysql_uri(uri)), impl_(std::make_unique<Impl>()) {
+}
 
 MySqlSyncDatabase::~MySqlSyncDatabase() {
   shutdown();
@@ -642,14 +636,10 @@ void MySqlSyncDatabase::connect_locked() {
     mysql_options(conn, MYSQL_OPT_SSL_VERIFY_SERVER_CERT, &on);
   }
 
-  if (!mysql_real_connect(conn,
-                          config_.host.c_str(),
+  if (!mysql_real_connect(conn, config_.host.c_str(),
                           config_.user.empty() ? nullptr : config_.user.c_str(),
                           config_.password.empty() ? nullptr : config_.password.c_str(),
-                          config_.database.c_str(),
-                          config_.port,
-                          nullptr,
-                          0)) {
+                          config_.database.c_str(), config_.port, nullptr, 0)) {
     std::string err = mysql_error(conn);
     mysql_close(conn);
     Logger::error("[mysql] Failed to connect to " + config_.host + ":" +
@@ -693,8 +683,7 @@ void MySqlSyncDatabase::exec_sql(const char* sql) {
   }
 }
 
-void MySqlSyncDatabase::ensure_column_exists(const char* table_name,
-                                             const char* column_name,
+void MySqlSyncDatabase::ensure_column_exists(const char* table_name, const char* column_name,
                                              const char* alter_sql) {
   MySqlStmt st(impl_->conn, R"sql(
     SELECT COUNT(*)
@@ -867,27 +856,26 @@ void MySqlSyncDatabase::initialize() {
     exec_sql(ddl);
   }
 
-  ensure_column_exists(
-      "synced_threads", "creator_discord_id",
-      "ALTER TABLE synced_threads ADD COLUMN creator_discord_id BIGINT UNSIGNED NOT NULL DEFAULT 0");
-  ensure_column_exists(
-      "synced_threads", "last_discord_message_id",
-      "ALTER TABLE synced_threads ADD COLUMN last_discord_message_id BIGINT UNSIGNED NOT NULL DEFAULT 0");
+  ensure_column_exists("synced_threads", "creator_discord_id",
+                       "ALTER TABLE synced_threads ADD COLUMN creator_discord_id BIGINT UNSIGNED "
+                       "NOT NULL DEFAULT 0");
+  ensure_column_exists("synced_threads", "last_discord_message_id",
+                       "ALTER TABLE synced_threads ADD COLUMN last_discord_message_id BIGINT "
+                       "UNSIGNED NOT NULL DEFAULT 0");
   ensure_column_exists(
       "synced_threads", "head_sha",
       "ALTER TABLE synced_threads ADD COLUMN head_sha VARCHAR(64) NOT NULL DEFAULT ''");
-  ensure_column_exists(
-      "synced_messages", "author_discord_id",
-      "ALTER TABLE synced_messages ADD COLUMN author_discord_id BIGINT UNSIGNED NOT NULL DEFAULT 0");
+  ensure_column_exists("synced_messages", "author_discord_id",
+                       "ALTER TABLE synced_messages ADD COLUMN author_discord_id BIGINT UNSIGNED "
+                       "NOT NULL DEFAULT 0");
   ensure_column_exists(
       "synced_messages", "posted_via_user_oauth",
       "ALTER TABLE synced_messages ADD COLUMN posted_via_user_oauth TINYINT(1) NOT NULL DEFAULT 0");
   ensure_column_exists(
       "synced_messages", "author_username",
       "ALTER TABLE synced_messages ADD COLUMN author_username VARCHAR(255) NOT NULL DEFAULT ''");
-  ensure_column_exists(
-      "synced_messages", "author_avatar_url",
-      "ALTER TABLE synced_messages ADD COLUMN author_avatar_url TEXT NOT NULL");
+  ensure_column_exists("synced_messages", "author_avatar_url",
+                       "ALTER TABLE synced_messages ADD COLUMN author_avatar_url TEXT NOT NULL");
 
   impl_->schema_initialized = true;
 }
@@ -1137,9 +1125,7 @@ void MySqlSyncDatabase::update(const SyncedMessage& message) {
   st.step_done();
 }
 
-void MySqlSyncDatabase::update_job_retry(int64_t job_id,
-                                         int attempts,
-                                         int64_t next_run_at,
+void MySqlSyncDatabase::update_job_retry(int64_t job_id, int attempts, int64_t next_run_at,
                                          const std::string& last_error) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_connected();
@@ -1274,7 +1260,7 @@ std::vector<uint64_t> MySqlSyncDatabase::list_bound_guilds() {
 }
 
 std::vector<ChannelRoute> MySqlSyncDatabase::find_active_routes(const std::string& repo_full_name,
-                                                                  EntityType type) {
+                                                                EntityType type) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_connected();
   MySqlStmt st(impl_->conn, R"sql(
@@ -1341,9 +1327,7 @@ std::optional<SyncedThread> MySqlSyncDatabase::find_thread_by_id(uint64_t thread
 }
 
 std::optional<SyncedThread> MySqlSyncDatabase::find_thread_by_issue(
-    const std::string& repo_full_name,
-    int number,
-    uint64_t forum_channel_id) {
+    const std::string& repo_full_name, int number, uint64_t forum_channel_id) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_connected();
   MySqlStmt st(impl_->conn, R"sql(
@@ -1362,8 +1346,7 @@ std::optional<SyncedThread> MySqlSyncDatabase::find_thread_by_issue(
 }
 
 std::vector<SyncedThread> MySqlSyncDatabase::find_threads_by_issue(
-    const std::string& repo_full_name,
-    int number) {
+    const std::string& repo_full_name, int number) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_connected();
   MySqlStmt st(impl_->conn, R"sql(
@@ -1472,8 +1455,7 @@ std::optional<SyncedMessage> MySqlSyncDatabase::find_message_by_discord_id(
 }
 
 std::optional<SyncedMessage> MySqlSyncDatabase::find_message_by_github_id(
-    uint64_t thread_id,
-    int64_t github_comment_id) {
+    uint64_t thread_id, int64_t github_comment_id) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_connected();
   MySqlStmt st(impl_->conn, R"sql(
@@ -1583,8 +1565,8 @@ std::optional<std::string> MySqlSyncDatabase::find_github_label(uint64_t forum_c
 }
 
 void MySqlSyncDatabase::upsert_tag_mapping(uint64_t forum_channel_id,
-                                             const std::string& github_label,
-                                             uint64_t discord_tag_id) {
+                                           const std::string& github_label,
+                                           uint64_t discord_tag_id) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_connected();
   MySqlStmt st(impl_->conn, R"sql(
@@ -1640,8 +1622,7 @@ void MySqlSyncDatabase::save_pending_verification(const PendingVerification& pen
 }
 
 std::optional<PendingVerification> MySqlSyncDatabase::consume_pending_verification(
-    const std::string& nonce,
-    int64_t now_epoch_sec) {
+    const std::string& nonce, int64_t now_epoch_sec) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_connected();
   exec_sql("START TRANSACTION");
@@ -1811,8 +1792,7 @@ void MySqlSyncDatabase::delete_message(uint64_t discord_msg_id) {
   st.step_done();
 }
 
-void MySqlSyncDatabase::delete_route(uint64_t guild_id,
-                                     const std::string& repo_full_name,
+void MySqlSyncDatabase::delete_route(uint64_t guild_id, const std::string& repo_full_name,
                                      std::optional<EntityType> type) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_connected();
@@ -1837,7 +1817,7 @@ void MySqlSyncDatabase::delete_route(uint64_t guild_id,
 }
 
 void MySqlSyncDatabase::delete_binding_if_unused(uint64_t guild_id,
-                                                  const std::string& repo_full_name) {
+                                                 const std::string& repo_full_name) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_connected();
   int64_t remaining = 0;
@@ -1852,7 +1832,8 @@ void MySqlSyncDatabase::delete_binding_if_unused(uint64_t guild_id,
     }
   }
   if (remaining == 0) {
-    MySqlStmt del(impl_->conn, "DELETE FROM repo_bindings WHERE guild_id = ? AND repo_full_name = ?");
+    MySqlStmt del(impl_->conn,
+                  "DELETE FROM repo_bindings WHERE guild_id = ? AND repo_full_name = ?");
     del.bind_uint64(1, guild_id);
     del.bind_text(2, repo_full_name);
     del.step_done();
@@ -1860,7 +1841,7 @@ void MySqlSyncDatabase::delete_binding_if_unused(uint64_t guild_id,
 }
 
 std::optional<OutboxJob> MySqlSyncDatabase::claim_next_ready_job(int64_t now_epoch_sec,
-                                                                   int max_attempts) {
+                                                                 int max_attempts) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_connected();
   MySqlStmt st(impl_->conn, R"sql(
@@ -1958,8 +1939,7 @@ void MySqlSyncDatabase::upsert_role_permission(const RolePermissionRule& rule) {
   st.step_done();
 }
 
-void MySqlSyncDatabase::delete_role_permission(uint64_t guild_id,
-                                               uint64_t role_id,
+void MySqlSyncDatabase::delete_role_permission(uint64_t guild_id, uint64_t role_id,
                                                const std::string& repo_full_name) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_connected();

@@ -173,17 +173,10 @@ struct InstallationEvent {
   std::vector<std::string> repositories_removed;
 };
 
-using SyncEvent = std::variant<
-    IssueOpenedEvent,
-    IssueEditedEvent,
-    IssueStateChangedEvent,
-    IssueLabelsChangedEvent,
-    IssueDeletedEvent,
-    PullRequestSynchronizedEvent,
-    CommentCreatedEvent,
-    CommentEditedEvent,
-    CommentDeletedEvent,
-    InstallationEvent>;
+using SyncEvent =
+    std::variant<IssueOpenedEvent, IssueEditedEvent, IssueStateChangedEvent,
+                 IssueLabelsChangedEvent, IssueDeletedEvent, PullRequestSynchronizedEvent,
+                 CommentCreatedEvent, CommentEditedEvent, CommentDeletedEvent, InstallationEvent>;
 
 }  // namespace syncbot
 

@@ -62,9 +62,7 @@ CliParseResult CliOptions::parse(int argc, const char* const* argv) {
   return result;
 }
 
-std::optional<int> CliOptions::handle(int argc,
-                                      const char* const* argv,
-                                      std::ostream& out,
+std::optional<int> CliOptions::handle(int argc, const char* const* argv, std::ostream& out,
                                       std::ostream& err) {
   const CliParseResult parsed = parse(argc, argv);
   switch (parsed.action) {
@@ -77,8 +75,7 @@ std::optional<int> CliOptions::handle(int argc,
       out << format_version();
       return parsed.exit_code;
     case CliAction::Error:
-      err << parsed.error_message << "\nRun '" << parsed.program_name
-          << " --help' for usage.\n";
+      err << parsed.error_message << "\nRun '" << parsed.program_name << " --help' for usage.\n";
       return parsed.exit_code;
   }
   return std::nullopt;
@@ -112,8 +109,8 @@ std::string CliOptions::format_help(std::string_view program_name) {
 
 std::string CliOptions::format_version() {
   std::ostringstream oss;
-  oss << "discord-github-sync " << build_info::PROJECT_VERSION << " ("
-      << build_info::GIT_COMMIT_SHA << ")\n";
+  oss << "discord-github-sync " << build_info::PROJECT_VERSION << " (" << build_info::GIT_COMMIT_SHA
+      << ")\n";
   return oss.str();
 }
 

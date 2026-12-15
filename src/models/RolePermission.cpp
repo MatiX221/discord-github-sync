@@ -17,8 +17,7 @@ std::string to_lower_ascii(std::string_view s) {
   return out;
 }
 
-std::pair<uint32_t, uint32_t> merged_role_rule(uint64_t role_id,
-                                               const std::string& repo_full_name,
+std::pair<uint32_t, uint32_t> merged_role_rule(uint64_t role_id, const std::string& repo_full_name,
                                                const std::vector<RolePermissionRule>& guild_rules) {
   const RolePermissionRule* server_rule = nullptr;
   const RolePermissionRule* repo_rule = nullptr;
@@ -87,9 +86,9 @@ std::optional<std::pair<uint32_t, uint32_t>> role_preset_masks(std::string_view 
     return std::make_pair(kAllBotPermsMask, uint32_t{0});
   }
   if (lower == "triage") {
-    constexpr uint32_t kTriageAllow =
-        perm_bit(BotPerm::TriageAny) | perm_bit(BotPerm::TriageOwn) |
-        perm_bit(BotPerm::CreateIssues) | perm_bit(BotPerm::SyncComments);
+    constexpr uint32_t kTriageAllow = perm_bit(BotPerm::TriageAny) | perm_bit(BotPerm::TriageOwn) |
+                                      perm_bit(BotPerm::CreateIssues) |
+                                      perm_bit(BotPerm::SyncComments);
     return std::make_pair(kTriageAllow, uint32_t{0});
   }
   if (lower == "creator") {
@@ -107,9 +106,9 @@ std::string detect_role_preset_name(uint32_t allow_mask, uint32_t deny_mask) {
   if (a == kAllBotPermsMask && d == 0) {
     return "maintainer";
   }
-  constexpr uint32_t kTriageAllow =
-      perm_bit(BotPerm::TriageAny) | perm_bit(BotPerm::TriageOwn) |
-      perm_bit(BotPerm::CreateIssues) | perm_bit(BotPerm::SyncComments);
+  constexpr uint32_t kTriageAllow = perm_bit(BotPerm::TriageAny) | perm_bit(BotPerm::TriageOwn) |
+                                    perm_bit(BotPerm::CreateIssues) |
+                                    perm_bit(BotPerm::SyncComments);
   if (a == kTriageAllow && d == 0) {
     return "triage";
   }
@@ -129,8 +128,7 @@ bool has_bot_perm(uint32_t mask, BotPerm perm) noexcept {
 
 uint32_t resolve_effective_permissions(uint64_t guild_id,
                                        const std::vector<uint64_t>& member_role_ids,
-                                       bool is_guild_admin,
-                                       const std::string& repo_full_name,
+                                       bool is_guild_admin, const std::string& repo_full_name,
                                        const std::vector<RolePermissionRule>& guild_rules) {
   if (is_guild_admin) {
     return kAllBotPermsMask;
@@ -156,9 +154,7 @@ uint32_t resolve_effective_permissions(uint64_t guild_id,
 }
 
 std::vector<RoleFlagState> inspect_single_role_permissions(
-    uint64_t guild_id,
-    uint64_t role_id,
-    const std::string& repo_full_name,
+    uint64_t guild_id, uint64_t role_id, const std::string& repo_full_name,
     const std::vector<RolePermissionRule>& guild_rules) {
   const RolePermissionRule* ev_server = nullptr;
   const RolePermissionRule* ev_repo = nullptr;

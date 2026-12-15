@@ -40,27 +40,18 @@ public:
     std::vector<std::string> matching_repos;
   };
 
-  SyncCoordinator(const AppConfig& config,
-                  ISyncDatabase& db,
-                  HybridAuthProvider& auth_provider,
-                  GitHubClient& github_client,
-                  DiscordAdapter& discord_adapter,
-                  TagSyncMapper& tag_mapper,
-                  OutboxWorker& outbox_worker);
+  SyncCoordinator(const AppConfig& config, ISyncDatabase& db, HybridAuthProvider& auth_provider,
+                  GitHubClient& github_client, DiscordAdapter& discord_adapter,
+                  TagSyncMapper& tag_mapper, OutboxWorker& outbox_worker);
   ~SyncCoordinator();
 
-  static std::string format_thread_title_parts(const std::string& repo_full_name,
-                                               EntityType type,
-                                               int number,
-                                               const std::string& raw_title,
-                                               bool shared_forum,
-                                               bool multi_repo_forum);
-  static std::string strip_thread_title_prefixes(const std::string& thread_title,
-                                                 int number,
+  static std::string format_thread_title_parts(const std::string& repo_full_name, EntityType type,
+                                               int number, const std::string& raw_title,
+                                               bool shared_forum, bool multi_repo_forum);
+  static std::string strip_thread_title_prefixes(const std::string& thread_title, int number,
                                                  const std::string& repo_full_name = {});
   static ManualPostRepoMatch resolve_manual_post_repo_target(
-      const std::string& raw_title,
-      const std::vector<std::string>& candidate_repos);
+      const std::string& raw_title, const std::vector<std::string>& candidate_repos);
 
   void wire_discord_events();
   void start_recovery();
@@ -133,16 +124,14 @@ private:
   JobExecutionResult run_update_discord_thread(const OutboxJob& job);
   JobExecutionResult run_delete_discord_thread(const OutboxJob& job);
 
-  std::optional<std::string> resolve_guild_repo(
-      const dpp::slashcommand_t& event,
-      const std::optional<std::string>& repo_opt,
-      std::string* error_out);
-  std::optional<SyncedThread> resolve_thread_target(
-      uint64_t guild_id,
-      const std::optional<std::string>& target_opt,
-      const std::optional<std::string>& repo_opt,
-      std::optional<uint64_t> fallback_channel_id,
-      std::string* error_out);
+  std::optional<std::string> resolve_guild_repo(const dpp::slashcommand_t& event,
+                                                const std::optional<std::string>& repo_opt,
+                                                std::string* error_out);
+  std::optional<SyncedThread> resolve_thread_target(uint64_t guild_id,
+                                                    const std::optional<std::string>& target_opt,
+                                                    const std::optional<std::string>& repo_opt,
+                                                    std::optional<uint64_t> fallback_channel_id,
+                                                    std::string* error_out);
 
   std::pair<std::optional<AuthMode>, std::optional<int64_t>> resolve_repo_auth(
       uint64_t guild_id, const std::string& repo_full_name);
@@ -150,48 +139,35 @@ private:
                                                        bool force_refresh = false);
 
   bool is_slash_guild_admin(const dpp::slashcommand_t& event) const;
-  bool member_has_bot_perm(const dpp::slashcommand_t& event,
-                           BotPerm perm,
+  bool member_has_bot_perm(const dpp::slashcommand_t& event, BotPerm perm,
                            const std::string& repo_full_name = {}) const;
-  bool member_has_bot_perm_message(uint64_t guild_id,
-                                   uint64_t user_id,
-                                   bool has_hinted_roles,
-                                   const std::vector<uint64_t>& hinted_roles,
-                                   BotPerm perm,
+  bool member_has_bot_perm_message(uint64_t guild_id, uint64_t user_id, bool has_hinted_roles,
+                                   const std::vector<uint64_t>& hinted_roles, BotPerm perm,
                                    const std::string& repo_full_name = {}) const;
   bool has_thread_control_permission(const dpp::slashcommand_t& event,
                                      const SyncedThread& th) const;
 
-  std::string format_thread_title(uint64_t guild_id,
-                                  const std::string& repo_full_name,
-                                  EntityType type,
-                                  int number,
-                                  const std::string& raw_title);
+  std::string format_thread_title(uint64_t guild_id, const std::string& repo_full_name,
+                                  EntityType type, int number, const std::string& raw_title);
   DiscordToGitHubContext build_discord_md_context(const DiscordMessageEvent& event) const;
   std::string translate_discord_message_with_reply(const DiscordMessageEvent& event);
 
   void enqueue_github_to_discord_issue(const IssueOpenedEvent& ev, const ChannelRoute& route);
   bool enqueue_github_comment_to_route(const CommentCreatedEvent& ev, const ChannelRoute& route);
-  std::vector<uint64_t> compute_lifecycle_tags(
-      uint64_t forum_channel_id,
-      const std::vector<uint64_t>& existing_tag_ids,
-      bool strip_workflow,
-      const std::optional<std::string>& add_lifecycle_tag,
-      const std::vector<std::string>& extra_labels = {});
-  bool is_route_active(uint64_t guild_id,
-                       const std::string& repo_full_name,
-                       EntityType type,
+  std::vector<uint64_t> compute_lifecycle_tags(uint64_t forum_channel_id,
+                                               const std::vector<uint64_t>& existing_tag_ids,
+                                               bool strip_workflow,
+                                               const std::optional<std::string>& add_lifecycle_tag,
+                                               const std::vector<std::string>& extra_labels = {});
+  bool is_route_active(uint64_t guild_id, const std::string& repo_full_name, EntityType type,
                        uint64_t forum_channel_id) const;
   bool is_thread_route_active(const SyncedThread& th) const;
   void reconcile_forum_thread_titles(uint64_t forum_channel_id);
-  std::vector<ChannelRoute> save_bound_routes(uint64_t guild_id,
-                                              const std::string& repo_full_name,
+  std::vector<ChannelRoute> save_bound_routes(uint64_t guild_id, const std::string& repo_full_name,
                                               std::optional<uint64_t> issues_ch,
                                               std::optional<uint64_t> prs_ch);
-  void post_github_state_notice(const SyncedThread& th,
-                                const IssueStateChangedEvent& ev,
-                                const std::optional<int>& canonical_issue_num,
-                                bool is_duplicate,
+  void post_github_state_notice(const SyncedThread& th, const IssueStateChangedEvent& ev,
+                                const std::optional<int>& canonical_issue_num, bool is_duplicate,
                                 bool merged_pr,
                                 const std::optional<std::vector<uint64_t>>& updated_tags);
   void process_pending_reconciles();

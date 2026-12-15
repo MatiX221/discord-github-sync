@@ -45,21 +45,16 @@ public:
                                        const GitHubToDiscordContext& ctx = {});
 
   static std::vector<DiscordMessageSegment> split_github_to_discord_segments(
-      std::string_view markdown,
-      const GitHubToDiscordContext& ctx = {},
+      std::string_view markdown, const GitHubToDiscordContext& ctx = {},
       std::size_t max_len = kDefaultDiscordChunkLimit);
 
   static std::vector<std::string> split_for_discord(
-      std::string_view text,
-      std::size_t max_len = kDefaultDiscordChunkLimit);
+      std::string_view text, std::size_t max_len = kDefaultDiscordChunkLimit);
 
-  static std::string truncate_for_discord(
-      std::string_view text,
-      std::string_view fallback_url = {},
-      std::size_t max_len = kDefaultDiscordTruncateLimit);
+  static std::string truncate_for_discord(std::string_view text, std::string_view fallback_url = {},
+                                          std::size_t max_len = kDefaultDiscordTruncateLimit);
 
-  static std::string format_reply_quote(std::string_view author,
-                                        std::string_view body,
+  static std::string format_reply_quote(std::string_view author, std::string_view body,
                                         std::size_t max_chars = 250);
 
   // Deterministic content fingerprint for echo-loop edit detection.

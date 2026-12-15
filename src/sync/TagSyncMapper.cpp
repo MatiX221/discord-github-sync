@@ -34,13 +34,12 @@ std::string truncate_tag_name(std::string_view label) {
 
 }  // namespace
 
-TagSyncMapper::TagSyncMapper(ISyncDatabase& db) : db_(db) {}
+TagSyncMapper::TagSyncMapper(ISyncDatabase& db) : db_(db) {
+}
 
 std::vector<uint64_t> TagSyncMapper::github_labels_to_discord_tags(
-    uint64_t forum_channel_id,
-    const std::vector<std::string>& labels,
-    const std::vector<ForumTagInfo>& existing_forum_tags,
-    const CreateForumTagFn& create_tag_fn) {
+    uint64_t forum_channel_id, const std::vector<std::string>& labels,
+    const std::vector<ForumTagInfo>& existing_forum_tags, const CreateForumTagFn& create_tag_fn) {
   std::vector<uint64_t> result;
   std::size_t forum_tag_count = existing_forum_tags.size();
 
@@ -54,9 +53,9 @@ std::vector<uint64_t> TagSyncMapper::github_labels_to_discord_tags(
     const std::string lower_truncated = to_lower_ascii(truncate_tag_name(label));
 
     if (tag_id.has_value() && !existing_forum_tags.empty()) {
-      const bool still_present = std::any_of(
-          existing_forum_tags.begin(), existing_forum_tags.end(),
-          [id = *tag_id](const ForumTagInfo& t) { return t.id == id; });
+      const bool still_present =
+          std::any_of(existing_forum_tags.begin(), existing_forum_tags.end(),
+                      [id = *tag_id](const ForumTagInfo& t) { return t.id == id; });
       if (!still_present) {
         tag_id.reset();
       }
@@ -86,8 +85,7 @@ std::vector<uint64_t> TagSyncMapper::github_labels_to_discord_tags(
                    " reached 20-tag limit; skipping label '" + label + "'");
     }
 
-    if (tag_id.has_value() &&
-        std::find(result.begin(), result.end(), *tag_id) == result.end()) {
+    if (tag_id.has_value() && std::find(result.begin(), result.end(), *tag_id) == result.end()) {
       result.push_back(*tag_id);
     }
   }
@@ -96,8 +94,7 @@ std::vector<uint64_t> TagSyncMapper::github_labels_to_discord_tags(
 }
 
 std::vector<std::string> TagSyncMapper::discord_tags_to_github_labels(
-    uint64_t forum_channel_id,
-    const std::vector<uint64_t>& tag_ids,
+    uint64_t forum_channel_id, const std::vector<uint64_t>& tag_ids,
     const std::vector<ForumTagInfo>& existing_forum_tags) {
   std::vector<std::string> labels;
   for (uint64_t tag_id : tag_ids) {

@@ -34,11 +34,8 @@ void wait_until_healthy(httplib::Client& cli) {
   assert(false && "WebhookServer failed to become healthy");
 }
 
-void post_webhook(httplib::Client& cli,
-                  const std::string& secret,
-                  const std::string& event_name,
-                  const std::string& delivery_id,
-                  const std::string& body,
+void post_webhook(httplib::Client& cli, const std::string& secret, const std::string& event_name,
+                  const std::string& delivery_id, const std::string& body,
                   int expected_status = 200) {
   httplib::Headers headers = {
       {"X-GitHub-Event", event_name},

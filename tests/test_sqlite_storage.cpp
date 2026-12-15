@@ -297,8 +297,7 @@ void test_role_permissions_crud() {
   bool saw_repo_update = false;
   for (const auto& r : found) {
     if (r.repo_full_name == "owner/repo-a") {
-      saw_repo_update =
-          (r.allow_mask & syncbot::perm_bit(syncbot::BotPerm::ManageBindings)) != 0;
+      saw_repo_update = (r.allow_mask & syncbot::perm_bit(syncbot::BotPerm::ManageBindings)) != 0;
     }
   }
   assert(saw_repo_update);

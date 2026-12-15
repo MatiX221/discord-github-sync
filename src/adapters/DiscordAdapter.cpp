@@ -1,12 +1,12 @@
 #include "adapters/DiscordAdapter.hpp"
 
 #include <dpp/dpp.h>
-#include <dpp/nlohmann/json.hpp>
 
 #include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cstdint>
+#include <dpp/nlohmann/json.hpp>
 #include <future>
 #include <map>
 #include <memory>
@@ -36,9 +36,8 @@ bool is_image_attachment(const dpp::attachment& att) {
     return true;
   }
   std::string lower = att.filename;
-  std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
-    return static_cast<char>(std::tolower(c));
-  });
+  std::transform(lower.begin(), lower.end(), lower.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
   return lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") ||
          lower.ends_with(".gif") || lower.ends_with(".webp");
 }
@@ -67,9 +66,8 @@ std::string sanitize_webhook_username(std::string_view login) {
     name.resize(80);
   }
   std::string lower = name;
-  std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
-    return static_cast<char>(std::tolower(c));
-  });
+  std::transform(lower.begin(), lower.end(), lower.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
   // Discord forbids "clyde" and "discord" inside webhook usernames.
   if (lower.find("discord") != std::string::npos || lower.find("clyde") != std::string::npos) {
     name += " (GH)";
@@ -104,11 +102,11 @@ void apply_http_error_metadata(ResultT& out, const dpp::confirmation_callback_t&
     } else if (cc.http_info.ratelimit_reset_after > 0) {
       out.retry_after_seconds = static_cast<int64_t>(cc.http_info.ratelimit_reset_after);
     }
-    Logger::warn("[discord] Retryable REST error (HTTP " + std::to_string(status) + "): " +
-                 out.error_message);
+    Logger::warn("[discord] Retryable REST error (HTTP " + std::to_string(status) +
+                 "): " + out.error_message);
   } else {
-    Logger::debug("[discord] Non-retryable REST error (HTTP " + std::to_string(status) + "): " +
-                  out.error_message);
+    Logger::debug("[discord] Non-retryable REST error (HTTP " + std::to_string(status) +
+                  "): " + out.error_message);
   }
 }
 
@@ -140,8 +138,7 @@ DiscordMessageEvent to_discord_message_event(const dpp::message& msg) {
   if (msg.webhook_id != 0) {
     ev.webhook_id = static_cast<uint64_t>(msg.webhook_id);
   }
-  if (msg.message_reference.message_id != 0 &&
-      msg.message_reference.type == dpp::mrt_default) {
+  if (msg.message_reference.message_id != 0 && msg.message_reference.type == dpp::mrt_default) {
     ev.reply_to_message_id = static_cast<uint64_t>(msg.message_reference.message_id);
     if (msg.message_reference.channel_id != 0) {
       ev.reply_to_channel_id = static_cast<uint64_t>(msg.message_reference.channel_id);
@@ -158,7 +155,8 @@ DiscordMessageEvent to_discord_message_event(const dpp::message& msg) {
 
 }  // namespace
 
-DiscordAdapter::DiscordAdapter(dpp::cluster& cluster) : cluster_(cluster) {}
+DiscordAdapter::DiscordAdapter(dpp::cluster& cluster) : cluster_(cluster) {
+}
 
 void DiscordAdapter::attach_callbacks(DiscordEventCallbacks callbacks) {
   callbacks_ = std::move(callbacks);
@@ -245,7 +243,7 @@ void DiscordAdapter::register_global_commands(const std::vector<dpp::slashcomman
 }
 
 void DiscordAdapter::reply_autocomplete(const dpp::autocomplete_t& event,
-                                          const std::vector<dpp::command_option_choice>& choices) {
+                                        const std::vector<dpp::command_option_choice>& choices) {
   dpp::interaction_response resp(dpp::ir_autocomplete_reply);
   const std::size_t limit = std::min<std::size_t>(choices.size(), 25);
   for (std::size_t i = 0; i < limit; ++i) {
@@ -255,9 +253,7 @@ void DiscordAdapter::reply_autocomplete(const dpp::autocomplete_t& event,
 }
 
 DiscordThreadCreateResult DiscordAdapter::create_forum_thread(
-    uint64_t forum_channel_id,
-    const std::string& title,
-    const std::string& initial_body,
+    uint64_t forum_channel_id, const std::string& title, const std::string& initial_body,
     const std::vector<uint64_t>& applied_tags) {
   auto promise = std::make_shared<std::promise<DiscordThreadCreateResult>>();
   auto future = promise->get_future();
@@ -274,12 +270,7 @@ DiscordThreadCreateResult DiscordAdapter::create_forum_thread(
   msg.allowed_mentions.parse_everyone = false;
 
   cluster_.thread_create_in_forum(
-      title,
-      dpp::snowflake(forum_channel_id),
-      msg,
-      dpp::arc_1_week,
-      0,
-      tag_snowflakes,
+      title, dpp::snowflake(forum_channel_id), msg, dpp::arc_1_week, 0, tag_snowflakes,
       [promise](const dpp::confirmation_callback_t& cc) {
         DiscordThreadCreateResult res;
         if (cc.is_error()) {
@@ -308,22 +299,15 @@ DiscordThreadCreateResult DiscordAdapter::create_forum_thread(
 }
 
 DiscordSimpleResult DiscordAdapter::edit_thread(
-    uint64_t thread_id,
-    uint64_t /*guild_id*/,
-    const std::optional<std::string>& name,
-    std::optional<bool> archived,
-    std::optional<bool> locked,
+    uint64_t thread_id, uint64_t /*guild_id*/, const std::optional<std::string>& name,
+    std::optional<bool> archived, std::optional<bool> locked,
     const std::optional<std::vector<uint64_t>>& applied_tags) {
   auto patch_once = [&](const json& patch_payload) -> DiscordSimpleResult {
     auto promise = std::make_shared<std::promise<DiscordSimpleResult>>();
     auto future = promise->get_future();
 
     cluster_.post_rest(
-        API_PATH "/channels",
-        std::to_string(thread_id),
-        "",
-        dpp::m_patch,
-        patch_payload.dump(),
+        API_PATH "/channels", std::to_string(thread_id), "", dpp::m_patch, patch_payload.dump(),
         [promise](json&, const dpp::http_request_completion_t& http) {
           DiscordSimpleResult res;
           if (http.status >= 200 && http.status < 300) {
@@ -408,24 +392,23 @@ DiscordSimpleResult DiscordAdapter::delete_thread(uint64_t thread_id) {
   auto promise = std::make_shared<std::promise<DiscordSimpleResult>>();
   auto future = promise->get_future();
 
-  cluster_.channel_delete(
-      dpp::snowflake(thread_id),
-      [promise](const dpp::confirmation_callback_t& cc) {
-        DiscordSimpleResult res;
-        if (cc.is_error()) {
-          if (cc.http_info.status == 404) {
-            res.ok = true;
-          } else {
-            apply_http_error_metadata(res, cc);
-          }
-        } else {
-          res.ok = true;
-        }
-        try {
-          promise->set_value(std::move(res));
-        } catch (const std::future_error&) {
-        }
-      });
+  cluster_.channel_delete(dpp::snowflake(thread_id),
+                          [promise](const dpp::confirmation_callback_t& cc) {
+                            DiscordSimpleResult res;
+                            if (cc.is_error()) {
+                              if (cc.http_info.status == 404) {
+                                res.ok = true;
+                              } else {
+                                apply_http_error_metadata(res, cc);
+                              }
+                            } else {
+                              res.ok = true;
+                            }
+                            try {
+                              promise->set_value(std::move(res));
+                            } catch (const std::future_error&) {
+                            }
+                          });
 
   if (future.wait_for(kDiscordRestTimeout) != std::future_status::ready) {
     Logger::warn("[discord] delete_thread timed out for thread " + std::to_string(thread_id));
@@ -471,8 +454,7 @@ DiscordMessageResult DiscordAdapter::post_message(uint64_t thread_id, const std:
   return future.get();
 }
 
-DiscordSimpleResult DiscordAdapter::edit_message(uint64_t thread_id,
-                                                 uint64_t message_id,
+DiscordSimpleResult DiscordAdapter::edit_message(uint64_t thread_id, uint64_t message_id,
                                                  const std::string& content) {
   auto promise = std::make_shared<std::promise<DiscordSimpleResult>>();
   auto future = promise->get_future();
@@ -511,25 +493,23 @@ DiscordSimpleResult DiscordAdapter::delete_message(uint64_t thread_id, uint64_t 
   auto promise = std::make_shared<std::promise<DiscordSimpleResult>>();
   auto future = promise->get_future();
 
-  cluster_.message_delete(
-      dpp::snowflake(message_id),
-      dpp::snowflake(thread_id),
-      [promise](const dpp::confirmation_callback_t& cc) {
-        DiscordSimpleResult res;
-        if (cc.is_error()) {
-          if (cc.http_info.status == 404) {
-            res.ok = true;  // Already deleted on Discord
-          } else {
-            apply_http_error_metadata(res, cc);
-          }
-        } else {
-          res.ok = true;
-        }
-        try {
-          promise->set_value(std::move(res));
-        } catch (const std::future_error&) {
-        }
-      });
+  cluster_.message_delete(dpp::snowflake(message_id), dpp::snowflake(thread_id),
+                          [promise](const dpp::confirmation_callback_t& cc) {
+                            DiscordSimpleResult res;
+                            if (cc.is_error()) {
+                              if (cc.http_info.status == 404) {
+                                res.ok = true;  // Already deleted on Discord
+                              } else {
+                                apply_http_error_metadata(res, cc);
+                              }
+                            } else {
+                              res.ok = true;
+                            }
+                            try {
+                              promise->set_value(std::move(res));
+                            } catch (const std::future_error&) {
+                            }
+                          });
 
   if (future.wait_for(kDiscordRestTimeout) != std::future_status::ready) {
     Logger::warn("[discord] delete_message timed out for msg " + std::to_string(message_id) +
@@ -585,8 +565,7 @@ std::optional<ForumWebhook> DiscordAdapter::get_or_create_forum_webhook(uint64_t
   new_wh.name = kSyncWebhookName;
 
   cluster_.create_webhook(
-      new_wh,
-      [create_promise, forum_channel_id](const dpp::confirmation_callback_t& cc) {
+      new_wh, [create_promise, forum_channel_id](const dpp::confirmation_callback_t& cc) {
         std::optional<ForumWebhook> created;
         if (!cc.is_error()) {
           const auto& wh = std::get<dpp::webhook>(cc.value);
@@ -643,8 +622,7 @@ DiscordMessageResult DiscordAdapter::execute_webhook_in_thread(const ForumWebhoo
   auto future = promise->get_future();
 
   cluster_.request(
-      url,
-      dpp::m_post,
+      url, dpp::m_post,
       [promise](const dpp::http_request_completion_t& http) {
         DiscordMessageResult res;
         if (http.status >= 200 && http.status < 300) {
@@ -677,8 +655,7 @@ DiscordMessageResult DiscordAdapter::execute_webhook_in_thread(const ForumWebhoo
         } catch (const std::future_error&) {
         }
       },
-      payload.dump(),
-      "application/json");
+      payload.dump(), "application/json");
 
   if (future.wait_for(kDiscordRestTimeout) != std::future_status::ready) {
     Logger::warn("[discord] Webhook execute timed out in thread " + std::to_string(thread_id));
@@ -690,11 +667,9 @@ DiscordMessageResult DiscordAdapter::execute_webhook_in_thread(const ForumWebhoo
   return future.get();
 }
 
-DiscordSimpleResult DiscordAdapter::edit_webhook_message_in_thread(const ForumWebhook& webhook,
-                                                                   uint64_t thread_id,
-                                                                   uint64_t message_id,
-                                                                   const std::string& content,
-                                                                   const std::string& embed_image_url) {
+DiscordSimpleResult DiscordAdapter::edit_webhook_message_in_thread(
+    const ForumWebhook& webhook, uint64_t thread_id, uint64_t message_id,
+    const std::string& content, const std::string& embed_image_url) {
   json payload = {
       {"content", content},
       {"allowed_mentions", {{"parse", json::array()}}},
@@ -711,8 +686,7 @@ DiscordSimpleResult DiscordAdapter::edit_webhook_message_in_thread(const ForumWe
   auto future = promise->get_future();
 
   cluster_.request(
-      url,
-      dpp::m_patch,
+      url, dpp::m_patch,
       [promise](const dpp::http_request_completion_t& http) {
         DiscordSimpleResult res;
         if (http.status >= 200 && http.status < 300) {
@@ -736,8 +710,7 @@ DiscordSimpleResult DiscordAdapter::edit_webhook_message_in_thread(const ForumWe
         } catch (const std::future_error&) {
         }
       },
-      payload.dump(),
-      "application/json");
+      payload.dump(), "application/json");
 
   if (future.wait_for(kDiscordRestTimeout) != std::future_status::ready) {
     Logger::warn("[discord] Webhook edit timed out for msg " + std::to_string(message_id) +
@@ -762,8 +735,7 @@ DiscordSimpleResult DiscordAdapter::delete_webhook_message_in_thread(const Forum
   auto future = promise->get_future();
 
   cluster_.request(
-      url,
-      dpp::m_delete,
+      url, dpp::m_delete,
       [promise](const dpp::http_request_completion_t& http) {
         DiscordSimpleResult res;
         if ((http.status >= 200 && http.status < 300) || http.status == 404) {
@@ -786,8 +758,7 @@ DiscordSimpleResult DiscordAdapter::delete_webhook_message_in_thread(const Forum
         } catch (const std::future_error&) {
         }
       },
-      "",
-      "application/json");
+      "", "application/json");
 
   if (future.wait_for(kDiscordRestTimeout) != std::future_status::ready) {
     Logger::warn("[discord] Webhook delete timed out for msg " + std::to_string(message_id) +
@@ -863,8 +834,8 @@ std::optional<uint64_t> DiscordAdapter::create_forum_tag(uint64_t forum_channel_
                        });
 
   if (get_future.wait_for(kDiscordRestTimeout) != std::future_status::ready) {
-    Logger::warn("[discord] Timed out loading forum channel " +
-                 std::to_string(forum_channel_id) + " to create tag '" + name + "'");
+    Logger::warn("[discord] Timed out loading forum channel " + std::to_string(forum_channel_id) +
+                 " to create tag '" + name + "'");
     return std::nullopt;
   }
   auto ch_opt = get_future.get();
@@ -897,8 +868,8 @@ std::optional<uint64_t> DiscordAdapter::create_forum_tag(uint64_t forum_channel_
           for (const auto& t : res_ch.available_tags) {
             if (t.name == name) {
               created_id = static_cast<uint64_t>(t.id);
-              Logger::info("[discord] Created forum tag '" + name + "' (id=" +
-                           std::to_string(*created_id) + ") in channel " +
+              Logger::info("[discord] Created forum tag '" + name +
+                           "' (id=" + std::to_string(*created_id) + ") in channel " +
                            std::to_string(forum_channel_id));
               break;
             }
@@ -951,8 +922,7 @@ DiscordThreadFetchResult DiscordAdapter::get_thread(uint64_t thread_id) {
                             res.not_found = true;
                           } else {
                             Logger::warn("[discord] get_thread failed for thread " +
-                                         std::to_string(thread_id) + ": " +
-                                         cc.get_error().message);
+                                         std::to_string(thread_id) + ": " + cc.get_error().message);
                           }
                         } else {
                           res.ok = true;
@@ -979,22 +949,22 @@ std::optional<DiscordMessageEvent> DiscordAdapter::get_message(uint64_t channel_
   auto promise = std::make_shared<std::promise<std::optional<DiscordMessageEvent>>>();
   auto future = promise->get_future();
 
-  cluster_.message_get(
-      dpp::snowflake(message_id), dpp::snowflake(channel_id),
-      [promise, channel_id, message_id](const dpp::confirmation_callback_t& cc) {
-        std::optional<DiscordMessageEvent> out;
-        if (cc.is_error()) {
-          Logger::debug("[discord] get_message failed for msg " + std::to_string(message_id) +
-                        " in channel " + std::to_string(channel_id) + ": " +
-                        cc.get_error().message);
-        } else {
-          out = to_discord_message_event(std::get<dpp::message>(cc.value));
-        }
-        try {
-          promise->set_value(std::move(out));
-        } catch (const std::future_error&) {
-        }
-      });
+  cluster_.message_get(dpp::snowflake(message_id), dpp::snowflake(channel_id),
+                       [promise, channel_id, message_id](const dpp::confirmation_callback_t& cc) {
+                         std::optional<DiscordMessageEvent> out;
+                         if (cc.is_error()) {
+                           Logger::debug("[discord] get_message failed for msg " +
+                                         std::to_string(message_id) + " in channel " +
+                                         std::to_string(channel_id) + ": " +
+                                         cc.get_error().message);
+                         } else {
+                           out = to_discord_message_event(std::get<dpp::message>(cc.value));
+                         }
+                         try {
+                           promise->set_value(std::move(out));
+                         } catch (const std::future_error&) {
+                         }
+                       });
 
   if (future.wait_for(kDiscordRestTimeout) != std::future_status::ready) {
     Logger::warn("[discord] get_message timed out for msg " + std::to_string(message_id) +
@@ -1005,9 +975,7 @@ std::optional<DiscordMessageEvent> DiscordAdapter::get_message(uint64_t channel_
 }
 
 std::optional<std::vector<DiscordMessageEvent>> DiscordAdapter::get_messages_after(
-    uint64_t channel_id,
-    uint64_t after_message_id,
-    uint64_t limit) {
+    uint64_t channel_id, uint64_t after_message_id, uint64_t limit) {
   auto promise = std::make_shared<std::promise<std::optional<std::vector<DiscordMessageEvent>>>>();
   auto future = promise->get_future();
 
@@ -1056,8 +1024,8 @@ std::optional<std::vector<DiscordThreadEvent>> DiscordAdapter::get_active_thread
       dpp::snowflake(guild_id), [promise, guild_id](const dpp::confirmation_callback_t& cc) {
         std::optional<std::vector<DiscordThreadEvent>> out;
         if (cc.is_error()) {
-          Logger::warn("[discord] get_active_threads failed for guild " +
-                       std::to_string(guild_id) + ": " + cc.get_error().message);
+          Logger::warn("[discord] get_active_threads failed for guild " + std::to_string(guild_id) +
+                       ": " + cc.get_error().message);
         } else {
           const auto& active = std::get<dpp::active_threads>(cc.value);
           std::vector<DiscordThreadEvent> threads;
@@ -1075,18 +1043,15 @@ std::optional<std::vector<DiscordThreadEvent>> DiscordAdapter::get_active_thread
       });
 
   if (future.wait_for(kDiscordRestTimeout) != std::future_status::ready) {
-    Logger::warn("[discord] get_active_threads timed out for guild " +
-                 std::to_string(guild_id));
+    Logger::warn("[discord] get_active_threads timed out for guild " + std::to_string(guild_id));
     return std::nullopt;
   }
   return future.get();
 }
 
-DiscordMemberContext DiscordAdapter::get_member_context(
-    uint64_t guild_id,
-    uint64_t user_id,
-    bool has_hinted_roles,
-    const std::vector<uint64_t>& hinted_roles) {
+DiscordMemberContext DiscordAdapter::get_member_context(uint64_t guild_id, uint64_t user_id,
+                                                        bool has_hinted_roles,
+                                                        const std::vector<uint64_t>& hinted_roles) {
   DiscordMemberContext ctx;
   if (guild_id == 0 || user_id == 0) {
     return ctx;
@@ -1119,9 +1084,8 @@ DiscordMemberContext DiscordAdapter::get_member_context(
           [promise, guild_id, user_id](const dpp::confirmation_callback_t& cc) {
             std::optional<dpp::guild_member> out;
             if (cc.is_error()) {
-              Logger::debug("[discord] guild_get_member failed (guild=" +
-                            std::to_string(guild_id) + ", user=" + std::to_string(user_id) +
-                            "): " + cc.get_error().message);
+              Logger::debug("[discord] guild_get_member failed (guild=" + std::to_string(guild_id) +
+                            ", user=" + std::to_string(user_id) + "): " + cc.get_error().message);
             } else {
               out = std::get<dpp::guild_member>(cc.value);
             }

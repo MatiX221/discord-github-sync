@@ -15,7 +15,8 @@ void test_image_segments() {
 
   const std::string flat = syncbot::MarkdownTranslator::github_to_discord(img_before_text, ctx);
   assert(flat.find("<img") == std::string::npos);
-  assert(flat.find("https://github.com/user-attachments/assets/a29fc9f9-1b60-43aa-a1f9-7776906a4326") !=
+  assert(flat.find(
+             "https://github.com/user-attachments/assets/a29fc9f9-1b60-43aa-a1f9-7776906a4326") !=
          std::string::npos);
   assert(flat.find("Hello from GitHub!") != std::string::npos);
 

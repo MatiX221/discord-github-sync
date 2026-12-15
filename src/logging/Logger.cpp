@@ -89,9 +89,9 @@ void open_stream_locked(const std::filesystem::path& path) {
     std::filesystem::create_directories(parent, ec);
     if (ec) {
       write_console(LogLevel::Warn,
-                    format_line(LogLevel::Warn,
-                                "Failed to create log directory for '" + path.string() +
-                                    "': " + ec.message() + "; falling back to console-only logging."));
+                    format_line(LogLevel::Warn, "Failed to create log directory for '" +
+                                                    path.string() + "': " + ec.message() +
+                                                    "; falling back to console-only logging."));
       return;
     }
   }
@@ -99,9 +99,8 @@ void open_stream_locked(const std::filesystem::path& path) {
   g_log_stream.open(path, std::ios::binary | std::ios::app);
   if (!g_log_stream.is_open()) {
     write_console(LogLevel::Warn,
-                  format_line(LogLevel::Warn,
-                              "Failed to open log file '" + path.string() +
-                                  "'; falling back to console-only logging."));
+                  format_line(LogLevel::Warn, "Failed to open log file '" + path.string() +
+                                                  "'; falling back to console-only logging."));
     return;
   }
 
@@ -148,10 +147,10 @@ void trim_log_file_from_top_locked(std::size_t incoming_bytes) {
   if (!g_log_stream.is_open()) {
     g_log_file_path.reset();
     g_current_file_bytes = 0;
-    write_console(LogLevel::Warn,
-                  format_line(LogLevel::Warn,
-                              "Failed to reopen log file '" + path.string() +
-                                  "' after trimming; falling back to console-only logging."));
+    write_console(
+        LogLevel::Warn,
+        format_line(LogLevel::Warn, "Failed to reopen log file '" + path.string() +
+                                        "' after trimming; falling back to console-only logging."));
     return;
   }
 
@@ -217,8 +216,7 @@ const char* log_level_to_string(LogLevel level) noexcept {
   return "INFO";
 }
 
-void Logger::init(LogLevel level,
-                  const std::optional<std::filesystem::path>& log_file,
+void Logger::init(LogLevel level, const std::optional<std::filesystem::path>& log_file,
                   std::size_t max_file_bytes) {
   std::lock_guard<std::mutex> lock(g_log_mtx);
   g_min_level.store(level, std::memory_order_relaxed);

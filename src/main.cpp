@@ -68,10 +68,10 @@ int main(int argc, char* argv[]) {
     syncbot::Logger::info(std::string("Starting discord-github-sync ") +
                           std::string(syncbot::build_info::PROJECT_VERSION) + " (" +
                           std::string(syncbot::build_info::GIT_COMMIT_SHA) + ")");
-    syncbot::Logger::info(std::string("Logging initialized (level=") +
-                          syncbot::log_level_to_string(config.log_level) + ", file=" +
-                          (config.log_file.has_value() ? config.log_file->string() : "disabled") +
-                          ")");
+    syncbot::Logger::info(
+        std::string("Logging initialized (level=") +
+        syncbot::log_level_to_string(config.log_level) +
+        ", file=" + (config.log_file.has_value() ? config.log_file->string() : "disabled") + ")");
 
     auto db = syncbot::DatabaseFactory::create(config);
 
@@ -112,18 +112,15 @@ int main(int argc, char* argv[]) {
     std::unique_ptr<syncbot::GitHubAppAuthProvider> app_provider;
     if (config.has_github_app()) {
       app_provider = std::make_unique<syncbot::GitHubAppAuthProvider>(
-          config.github_app_id,
-          config.github_app_private_key_path,
-          *db,
-          [&github_client_ptr](const std::string& url,
-                               const std::string& jwt,
+          config.github_app_id, config.github_app_private_key_path, *db,
+          [&github_client_ptr](const std::string& url, const std::string& jwt,
                                const std::string& body) -> std::pair<int, std::string> {
             return github_client_ptr->exchange_installation_token(url, jwt, body);
           });
     }
 
-    syncbot::HybridAuthProvider auth_provider(
-        std::move(pat_provider), std::move(app_provider), *db);
+    syncbot::HybridAuthProvider auth_provider(std::move(pat_provider), std::move(app_provider),
+                                              *db);
     syncbot::GitHubClient github_client(cluster, auth_provider);
     github_client_ptr = &github_client;
 
@@ -138,15 +135,13 @@ int main(int argc, char* argv[]) {
         },
         config.outbox_max_retries);
 
-    syncbot::SyncCoordinator coordinator(
-        config, *db, auth_provider, github_client, discord_adapter, tag_mapper, outbox_worker);
+    syncbot::SyncCoordinator coordinator(config, *db, auth_provider, github_client, discord_adapter,
+                                         tag_mapper, outbox_worker);
     coordinator_ptr = &coordinator;
     coordinator.wire_discord_events();
 
     syncbot::WebhookServer webhook_server(
-        config.webhook_host,
-        config.port,
-        config.github_webhook_secret,
+        config.webhook_host, config.port, config.github_webhook_secret,
         [&coordinator](syncbot::SyncEvent ev) { coordinator.handle_sync_event(std::move(ev)); },
         [&coordinator](const std::string& code, const std::string& state) {
           return coordinator.handle_oauth_callback(code, state);

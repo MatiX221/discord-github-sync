@@ -14,20 +14,20 @@ void test_title_formatting() {
   assert(syncbot::SyncCoordinator::format_thread_title_parts(
              repo, syncbot::EntityType::Issue, 42, "Fix bug", false, false) == "[#42] Fix bug");
 
-  assert(syncbot::SyncCoordinator::format_thread_title_parts(
-             repo, syncbot::EntityType::Issue, 42, "Fix bug", true, false) ==
-         "[Issue #42] Fix bug");
+  assert(syncbot::SyncCoordinator::format_thread_title_parts(repo, syncbot::EntityType::Issue, 42,
+                                                             "Fix bug", true,
+                                                             false) == "[Issue #42] Fix bug");
 
-  assert(syncbot::SyncCoordinator::format_thread_title_parts(
-             repo, syncbot::EntityType::PullRequest, 42, "Fix bug", true, false) ==
-         "[PR #42] Fix bug");
+  assert(syncbot::SyncCoordinator::format_thread_title_parts(repo, syncbot::EntityType::PullRequest,
+                                                             42, "Fix bug", true,
+                                                             false) == "[PR #42] Fix bug");
 
-  assert(syncbot::SyncCoordinator::format_thread_title_parts(
-             repo, syncbot::EntityType::Issue, 42, "Fix bug", false, true) ==
+  assert(syncbot::SyncCoordinator::format_thread_title_parts(repo, syncbot::EntityType::Issue, 42,
+                                                             "Fix bug", false, true) ==
          "[MatiX221/discord-github-sync] [#42] Fix bug");
 
-  assert(syncbot::SyncCoordinator::format_thread_title_parts(
-             repo, syncbot::EntityType::PullRequest, 42, "Fix bug", true, true) ==
+  assert(syncbot::SyncCoordinator::format_thread_title_parts(repo, syncbot::EntityType::PullRequest,
+                                                             42, "Fix bug", true, true) ==
          "[MatiX221/discord-github-sync] [PR #42] Fix bug");
 
   const std::string long_title(120, 'x');
@@ -107,14 +107,14 @@ void test_manual_post_repo_matching() {
   }
 
   {
-    const auto m = syncbot::SyncCoordinator::resolve_manual_post_repo_target(
-        "Unprefixed title", repos);
+    const auto m =
+        syncbot::SyncCoordinator::resolve_manual_post_repo_target("Unprefixed title", repos);
     assert(m.status == Status::MissingPrefix);
   }
 
   {
-    const auto m = syncbot::SyncCoordinator::resolve_manual_post_repo_target(
-        "[discord-github-sync]", repos);
+    const auto m =
+        syncbot::SyncCoordinator::resolve_manual_post_repo_target("[discord-github-sync]", repos);
     assert(m.status == Status::Matched);
     assert(m.clean_title.empty());
   }

@@ -40,33 +40,33 @@ struct EnumMapping {
         return enumerator;
       }
     }
-    throw std::invalid_argument("Invalid " + std::string(type_name) + " string: " +
-                                std::string(value));
+    throw std::invalid_argument("Invalid " + std::string(type_name) +
+                                " string: " + std::string(value));
   }
 };
 
 #define SYNCBOT_ENUM_DECL_ITEM(Name, Str) Name,
 #define SYNCBOT_ENUM_MAP_ITEM(Name, Str) std::pair{EnumCurrent::Name, std::string_view{Str}},
 
-#define SYNCBOT_DEFINE_STRING_ENUM(EnumType, FnPrefix, ITEMS_MACRO)                      \
-  enum class EnumType { ITEMS_MACRO(SYNCBOT_ENUM_DECL_ITEM) };                           \
-                                                                                         \
-  namespace detail {                                                                     \
-  inline constexpr auto FnPrefix##_mapping = []() constexpr {                            \
-    using EnumCurrent = EnumType;                                                        \
-    constexpr std::array entries{ITEMS_MACRO(SYNCBOT_ENUM_MAP_ITEM)};                    \
-    return EnumMapping<EnumType, entries.size()>{entries};                               \
-  }();                                                                                   \
-  static_assert(FnPrefix##_mapping.has_unique_strings(),                                 \
-                "Duplicate string mapping in " #EnumType);                               \
-  }                                                                                      \
-                                                                                         \
-  inline std::string FnPrefix##_to_string(EnumType value) {                              \
-    return detail::FnPrefix##_mapping.to_string(value, #EnumType);                       \
-  }                                                                                      \
-                                                                                         \
-  inline EnumType FnPrefix##_from_string(std::string_view value) {                       \
-    return detail::FnPrefix##_mapping.from_string(value, #EnumType);                     \
+#define SYNCBOT_DEFINE_STRING_ENUM(EnumType, FnPrefix, ITEMS_MACRO)   \
+  enum class EnumType { ITEMS_MACRO(SYNCBOT_ENUM_DECL_ITEM) };        \
+                                                                      \
+  namespace detail {                                                  \
+  inline constexpr auto FnPrefix##_mapping = []() constexpr {         \
+    using EnumCurrent = EnumType;                                     \
+    constexpr std::array entries{ITEMS_MACRO(SYNCBOT_ENUM_MAP_ITEM)}; \
+    return EnumMapping<EnumType, entries.size()>{entries};            \
+  }();                                                                \
+  static_assert(FnPrefix##_mapping.has_unique_strings(),              \
+                "Duplicate string mapping in " #EnumType);            \
+  }                                                                   \
+                                                                      \
+  inline std::string FnPrefix##_to_string(EnumType value) {           \
+    return detail::FnPrefix##_mapping.to_string(value, #EnumType);    \
+  }                                                                   \
+                                                                      \
+  inline EnumType FnPrefix##_from_string(std::string_view value) {    \
+    return detail::FnPrefix##_mapping.from_string(value, #EnumType);  \
   }
 
 }  // namespace syncbot

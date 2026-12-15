@@ -45,8 +45,7 @@ bool starts_with_icase(std::string_view s, std::string_view prefix) {
 
 using UriPtr = std::unique_ptr<mongoc_uri_t, decltype(&mongoc_uri_destroy)>;
 using ClientPtr = std::unique_ptr<mongoc_client_t, decltype(&mongoc_client_destroy)>;
-using CollectionPtr =
-    std::unique_ptr<mongoc_collection_t, decltype(&mongoc_collection_destroy)>;
+using CollectionPtr = std::unique_ptr<mongoc_collection_t, decltype(&mongoc_collection_destroy)>;
 using CursorPtr = std::unique_ptr<mongoc_cursor_t, decltype(&mongoc_cursor_destroy)>;
 
 class BsonPtr {
@@ -261,8 +260,7 @@ MongoConnectionConfig parse_mongo_uri(const std::string& uri) {
   ensure_mongoc_initialized();
 
   if (!starts_with_icase(uri, "mongodb://") && !starts_with_icase(uri, "mongodb+srv://")) {
-    throw_mongo_error(
-        "Invalid MongoDB URI scheme (expected mongodb:// or mongodb+srv://)");
+    throw_mongo_error("Invalid MongoDB URI scheme (expected mongodb:// or mongodb+srv://)");
   }
 
   bson_error_t err{};
@@ -279,7 +277,8 @@ MongoConnectionConfig parse_mongo_uri(const std::string& uri) {
 }
 
 MongoSyncDatabase::MongoSyncDatabase(std::string uri)
-    : config_(parse_mongo_uri(uri)), impl_(std::make_unique<Impl>()) {}
+    : config_(parse_mongo_uri(uri)), impl_(std::make_unique<Impl>()) {
+}
 
 MongoSyncDatabase::~MongoSyncDatabase() {
   shutdown();
@@ -323,14 +322,8 @@ void MongoSyncDatabase::create_indexes_locked() {
       {"synced_messages", "idx_messages_thread", false, {{"thread_id", 1}}},
       {"synced_messages", "idx_messages_github", false, {{"github_comment_id", 1}}},
       {"forum_webhooks", "uq_forum_webhook", true, {{"forum_channel_id", 1}}},
-      {"tag_mappings",
-       "uq_forum_label",
-       true,
-       {{"forum_channel_id", 1}, {"github_label", 1}}},
-      {"tag_mappings",
-       "idx_forum_tag",
-       false,
-       {{"forum_channel_id", 1}, {"discord_tag_id", 1}}},
+      {"tag_mappings", "uq_forum_label", true, {{"forum_channel_id", 1}, {"github_label", 1}}},
+      {"tag_mappings", "idx_forum_tag", false, {{"forum_channel_id", 1}, {"discord_tag_id", 1}}},
       {"pending_verifications", "uq_pending_nonce", true, {{"nonce", 1}}},
       {"linked_github_users", "uq_linked_discord", true, {{"discord_user_id", 1}}},
       {"sync_checkpoints", "uq_checkpoint_repo", true, {{"repo_full_name", 1}}},
@@ -367,8 +360,8 @@ void MongoSyncDatabase::create_indexes_locked() {
     bson_error_t err{};
     if (!mongoc_client_command_simple(impl_->client.get(), config_.database.c_str(), cmd.get(),
                                       nullptr, &reply.doc, &err)) {
-      throw_mongo_error(std::string("MongoDB createIndexes failed on ") + spec.collection +
-                               " (" + spec.name + "): " + err.message);
+      throw_mongo_error(std::string("MongoDB createIndexes failed on ") + spec.collection + " (" +
+                        spec.name + "): " + err.message);
     }
   }
 }
@@ -400,8 +393,7 @@ void MongoSyncDatabase::initialize() {
 
   BsonPtr ping(BCON_NEW("ping", BCON_INT32(1)), &bson_destroy);
   ScopedBson reply;
-  if (!mongoc_client_command_simple(client.get(), "admin", ping.get(), nullptr, &reply.doc,
-                                    &err)) {
+  if (!mongoc_client_command_simple(client.get(), "admin", ping.get(), nullptr, &reply.doc, &err)) {
     throw_mongo_error(std::string("Failed to connect to MongoDB: ") + err.message);
   }
 
@@ -431,14 +423,13 @@ int64_t MongoSyncDatabase::next_outbox_id_locked() {
                             &mongoc_find_and_modify_opts_destroy);
   mongoc_find_and_modify_opts_set_update(opts.get(), update.get());
   mongoc_find_and_modify_opts_set_flags(
-      opts.get(),
-      static_cast<mongoc_find_and_modify_flags_t>(MONGOC_FIND_AND_MODIFY_UPSERT |
-                                                  MONGOC_FIND_AND_MODIFY_RETURN_NEW));
+      opts.get(), static_cast<mongoc_find_and_modify_flags_t>(MONGOC_FIND_AND_MODIFY_UPSERT |
+                                                              MONGOC_FIND_AND_MODIFY_RETURN_NEW));
 
   ScopedBson reply;
   bson_error_t err{};
-  if (!mongoc_collection_find_and_modify_with_opts(coll.get(), query.get(), opts.get(),
-                                                   &reply.doc, &err)) {
+  if (!mongoc_collection_find_and_modify_with_opts(coll.get(), query.get(), opts.get(), &reply.doc,
+                                                   &err)) {
     throw_mongo_error(std::string("MongoDB sequence generation failed: ") + err.message);
   }
 
@@ -474,10 +465,10 @@ void MongoSyncDatabase::insert(const RepoBinding& binding) {
                     to_i64(binding.verified_by_discord_user));
   bson_append_int64(set_doc.get(), "updated_at", -1, updated_at);
 
-  BsonPtr ins_doc(BCON_NEW("guild_id", BCON_INT64(to_i64(binding.guild_id)), "repo_full_name",
-                           BCON_UTF8(binding.repo_full_name.c_str()), "created_at",
-                           BCON_INT64(created_at)),
-                  &bson_destroy);
+  BsonPtr ins_doc(
+      BCON_NEW("guild_id", BCON_INT64(to_i64(binding.guild_id)), "repo_full_name",
+               BCON_UTF8(binding.repo_full_name.c_str()), "created_at", BCON_INT64(created_at)),
+      &bson_destroy);
   BsonPtr update(bson_new(), &bson_destroy);
   bson_append_document(update.get(), "$set", -1, set_doc.get());
   bson_append_document(update.get(), "$setOnInsert", -1, ins_doc.get());
@@ -497,17 +488,17 @@ void MongoSyncDatabase::insert(const ChannelRoute& route) {
   auto coll = impl_->collection("channel_routes", config_.database);
 
   const std::string etype = entity_type_to_string(route.entity_type);
-  BsonPtr filter(BCON_NEW("guild_id", BCON_INT64(to_i64(route.guild_id)), "repo_full_name",
-                          BCON_UTF8(route.repo_full_name.c_str()), "entity_type",
-                          BCON_UTF8(etype.c_str())),
-                 &bson_destroy);
-  BsonPtr update(BCON_NEW("$set", "{", "forum_channel_id",
-                          BCON_INT64(to_i64(route.forum_channel_id)), "enabled",
-                          BCON_BOOL(route.enabled), "}", "$setOnInsert", "{", "guild_id",
-                          BCON_INT64(to_i64(route.guild_id)), "repo_full_name",
-                          BCON_UTF8(route.repo_full_name.c_str()), "entity_type",
-                          BCON_UTF8(etype.c_str()), "}"),
-                 &bson_destroy);
+  BsonPtr filter(
+      BCON_NEW("guild_id", BCON_INT64(to_i64(route.guild_id)), "repo_full_name",
+               BCON_UTF8(route.repo_full_name.c_str()), "entity_type", BCON_UTF8(etype.c_str())),
+      &bson_destroy);
+  BsonPtr update(
+      BCON_NEW("$set", "{", "forum_channel_id", BCON_INT64(to_i64(route.forum_channel_id)),
+               "enabled", BCON_BOOL(route.enabled), "}", "$setOnInsert", "{", "guild_id",
+               BCON_INT64(to_i64(route.guild_id)), "repo_full_name",
+               BCON_UTF8(route.repo_full_name.c_str()), "entity_type", BCON_UTF8(etype.c_str()),
+               "}"),
+      &bson_destroy);
   BsonPtr opts(BCON_NEW("upsert", BCON_BOOL(true)), &bson_destroy);
 
   ScopedBson reply;
@@ -606,9 +597,8 @@ void MongoSyncDatabase::insert(const SyncedMessage& message) {
   append_std_str(set_doc.get(), "author_username", message.author_username);
   append_std_str(set_doc.get(), "author_avatar_url", message.author_avatar_url);
 
-  BsonPtr ins_doc(
-      BCON_NEW("discord_message_id", BCON_INT64(to_i64(message.discord_message_id))),
-      &bson_destroy);
+  BsonPtr ins_doc(BCON_NEW("discord_message_id", BCON_INT64(to_i64(message.discord_message_id))),
+                  &bson_destroy);
   BsonPtr update(bson_new(), &bson_destroy);
   bson_append_document(update.get(), "$set", -1, set_doc.get());
   bson_append_document(update.get(), "$setOnInsert", -1, ins_doc.get());
@@ -618,8 +608,7 @@ void MongoSyncDatabase::insert(const SyncedMessage& message) {
   bson_error_t err{};
   if (!mongoc_collection_update_one(coll.get(), filter.get(), update.get(), opts.get(), &reply.doc,
                                     &err)) {
-    throw_mongo_error(std::string("MongoDB upsert synced_messages failed: ") +
-                             err.message);
+    throw_mongo_error(std::string("MongoDB upsert synced_messages failed: ") + err.message);
   }
 }
 
@@ -634,9 +623,8 @@ void MongoSyncDatabase::insert(const ForumWebhook& webhook) {
   bson_append_int64(set_doc.get(), "webhook_id", -1, to_i64(webhook.webhook_id));
   append_std_str(set_doc.get(), "webhook_token", webhook.webhook_token);
 
-  BsonPtr ins_doc(
-      BCON_NEW("forum_channel_id", BCON_INT64(to_i64(webhook.forum_channel_id))),
-      &bson_destroy);
+  BsonPtr ins_doc(BCON_NEW("forum_channel_id", BCON_INT64(to_i64(webhook.forum_channel_id))),
+                  &bson_destroy);
   BsonPtr update(bson_new(), &bson_destroy);
   bson_append_document(update.get(), "$set", -1, set_doc.get());
   bson_append_document(update.get(), "$setOnInsert", -1, ins_doc.get());
@@ -736,14 +724,11 @@ void MongoSyncDatabase::update(const SyncedMessage& message) {
   bson_error_t err{};
   if (!mongoc_collection_update_one(coll.get(), filter.get(), update.get(), nullptr, &reply.doc,
                                     &err)) {
-    throw_mongo_error(std::string("MongoDB update synced_messages failed: ") +
-                             err.message);
+    throw_mongo_error(std::string("MongoDB update synced_messages failed: ") + err.message);
   }
 }
 
-void MongoSyncDatabase::update_job_retry(int64_t job_id,
-                                         int attempts,
-                                         int64_t next_run_at,
+void MongoSyncDatabase::update_job_retry(int64_t job_id, int attempts, int64_t next_run_at,
                                          const std::string& last_error) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_ready();
@@ -773,8 +758,8 @@ void MongoSyncDatabase::upsert_repo_installation(const std::string& repo_full_na
   auto coll = impl_->collection("repo_installations", config_.database);
 
   BsonPtr filter(BCON_NEW("repo_full_name", BCON_UTF8(repo_full_name.c_str())), &bson_destroy);
-  BsonPtr update(BCON_NEW("$set", "{", "installation_id", BCON_INT64(installation_id),
-                          "updated_at", BCON_INT64(std::time(nullptr)), "}", "$setOnInsert", "{",
+  BsonPtr update(BCON_NEW("$set", "{", "installation_id", BCON_INT64(installation_id), "updated_at",
+                          BCON_INT64(std::time(nullptr)), "}", "$setOnInsert", "{",
                           "repo_full_name", BCON_UTF8(repo_full_name.c_str()), "}"),
                  &bson_destroy);
   BsonPtr opts(BCON_NEW("upsert", BCON_BOOL(true)), &bson_destroy);
@@ -783,8 +768,7 @@ void MongoSyncDatabase::upsert_repo_installation(const std::string& repo_full_na
   bson_error_t err{};
   if (!mongoc_collection_update_one(coll.get(), filter.get(), update.get(), opts.get(), &reply.doc,
                                     &err)) {
-    throw_mongo_error(std::string("MongoDB upsert repo_installations failed: ") +
-                             err.message);
+    throw_mongo_error(std::string("MongoDB upsert repo_installations failed: ") + err.message);
   }
 }
 
@@ -797,13 +781,11 @@ void MongoSyncDatabase::remove_repo_installation(const std::string& repo_full_na
   ScopedBson reply;
   bson_error_t err{};
   if (!mongoc_collection_delete_many(coll.get(), filter.get(), nullptr, &reply.doc, &err)) {
-    throw_mongo_error(std::string("MongoDB delete repo_installations failed: ") +
-                             err.message);
+    throw_mongo_error(std::string("MongoDB delete repo_installations failed: ") + err.message);
   }
 }
 
-std::optional<int64_t> MongoSyncDatabase::find_installation_id(
-    const std::string& repo_full_name) {
+std::optional<int64_t> MongoSyncDatabase::find_installation_id(const std::string& repo_full_name) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_ready();
   auto coll = impl_->collection("repo_installations", config_.database);
@@ -817,8 +799,7 @@ std::optional<int64_t> MongoSyncDatabase::find_installation_id(
   }
   bson_error_t err{};
   if (mongoc_cursor_error(cur.get(), &err)) {
-    throw_mongo_error(std::string("MongoDB find repo_installations failed: ") +
-                             err.message);
+    throw_mongo_error(std::string("MongoDB find repo_installations failed: ") + err.message);
   }
   return std::nullopt;
 }
@@ -930,7 +911,7 @@ std::vector<uint64_t> MongoSyncDatabase::list_bound_guilds() {
 }
 
 std::vector<ChannelRoute> MongoSyncDatabase::find_active_routes(const std::string& repo_full_name,
-                                                                  EntityType type) {
+                                                                EntityType type) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_ready();
   auto coll = impl_->collection("channel_routes", config_.database);
@@ -958,9 +939,9 @@ std::vector<ChannelRoute> MongoSyncDatabase::find_routes_by_forum(uint64_t forum
   ensure_ready();
   auto coll = impl_->collection("channel_routes", config_.database);
 
-  BsonPtr filter(
-      BCON_NEW("forum_channel_id", BCON_INT64(to_i64(forum_channel_id)), "enabled", BCON_BOOL(true)),
-      &bson_destroy);
+  BsonPtr filter(BCON_NEW("forum_channel_id", BCON_INT64(to_i64(forum_channel_id)), "enabled",
+                          BCON_BOOL(true)),
+                 &bson_destroy);
   CursorPtr cur(mongoc_collection_find_with_opts(coll.get(), filter.get(), nullptr, nullptr),
                 &mongoc_cursor_destroy);
   std::vector<ChannelRoute> out;
@@ -1018,17 +999,15 @@ std::optional<SyncedThread> MongoSyncDatabase::find_thread_by_id(uint64_t thread
 }
 
 std::optional<SyncedThread> MongoSyncDatabase::find_thread_by_issue(
-    const std::string& repo_full_name,
-    int number,
-    uint64_t forum_channel_id) {
+    const std::string& repo_full_name, int number, uint64_t forum_channel_id) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_ready();
   auto coll = impl_->collection("synced_threads", config_.database);
 
-  BsonPtr filter(BCON_NEW("repo_full_name", BCON_UTF8(repo_full_name.c_str()), "number",
-                          BCON_INT32(number), "forum_channel_id",
-                          BCON_INT64(to_i64(forum_channel_id))),
-                 &bson_destroy);
+  BsonPtr filter(
+      BCON_NEW("repo_full_name", BCON_UTF8(repo_full_name.c_str()), "number", BCON_INT32(number),
+               "forum_channel_id", BCON_INT64(to_i64(forum_channel_id))),
+      &bson_destroy);
   CursorPtr cur(mongoc_collection_find_with_opts(coll.get(), filter.get(), nullptr, nullptr),
                 &mongoc_cursor_destroy);
   const bson_t* doc = nullptr;
@@ -1043,8 +1022,7 @@ std::optional<SyncedThread> MongoSyncDatabase::find_thread_by_issue(
 }
 
 std::vector<SyncedThread> MongoSyncDatabase::find_threads_by_issue(
-    const std::string& repo_full_name,
-    int number) {
+    const std::string& repo_full_name, int number) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_ready();
   auto coll = impl_->collection("synced_threads", config_.database);
@@ -1149,8 +1127,7 @@ void MongoSyncDatabase::update_thread_last_message(uint64_t thread_id, uint64_t 
   bson_error_t err{};
   if (!mongoc_collection_update_one(coll.get(), filter.get(), update.get(), nullptr, &reply.doc,
                                     &err)) {
-    throw_mongo_error(std::string("MongoDB update_thread_last_message failed: ") +
-                             err.message);
+    throw_mongo_error(std::string("MongoDB update_thread_last_message failed: ") + err.message);
   }
 }
 
@@ -1160,8 +1137,7 @@ std::optional<SyncedMessage> MongoSyncDatabase::find_message_by_discord_id(
   ensure_ready();
   auto coll = impl_->collection("synced_messages", config_.database);
 
-  BsonPtr filter(BCON_NEW("discord_message_id", BCON_INT64(to_i64(discord_msg_id))),
-                 &bson_destroy);
+  BsonPtr filter(BCON_NEW("discord_message_id", BCON_INT64(to_i64(discord_msg_id))), &bson_destroy);
   CursorPtr cur(mongoc_collection_find_with_opts(coll.get(), filter.get(), nullptr, nullptr),
                 &mongoc_cursor_destroy);
   const bson_t* doc = nullptr;
@@ -1170,15 +1146,13 @@ std::optional<SyncedMessage> MongoSyncDatabase::find_message_by_discord_id(
   }
   bson_error_t err{};
   if (mongoc_cursor_error(cur.get(), &err)) {
-    throw_mongo_error(std::string("MongoDB find_message_by_discord_id failed: ") +
-                             err.message);
+    throw_mongo_error(std::string("MongoDB find_message_by_discord_id failed: ") + err.message);
   }
   return std::nullopt;
 }
 
 std::optional<SyncedMessage> MongoSyncDatabase::find_message_by_github_id(
-    uint64_t thread_id,
-    int64_t github_comment_id) {
+    uint64_t thread_id, int64_t github_comment_id) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_ready();
   auto coll = impl_->collection("synced_messages", config_.database);
@@ -1194,8 +1168,7 @@ std::optional<SyncedMessage> MongoSyncDatabase::find_message_by_github_id(
   }
   bson_error_t err{};
   if (mongoc_cursor_error(cur.get(), &err)) {
-    throw_mongo_error(std::string("MongoDB find_message_by_github_id failed: ") +
-                             err.message);
+    throw_mongo_error(std::string("MongoDB find_message_by_github_id failed: ") + err.message);
   }
   return std::nullopt;
 }
@@ -1216,8 +1189,7 @@ std::vector<SyncedMessage> MongoSyncDatabase::find_messages_by_github_id(
   }
   bson_error_t err{};
   if (mongoc_cursor_error(cur.get(), &err)) {
-    throw_mongo_error(std::string("MongoDB find_messages_by_github_id failed: ") +
-                             err.message);
+    throw_mongo_error(std::string("MongoDB find_messages_by_github_id failed: ") + err.message);
   }
   return out;
 }
@@ -1249,8 +1221,7 @@ std::optional<ForumWebhook> MongoSyncDatabase::find_forum_webhook(uint64_t forum
   ensure_ready();
   auto coll = impl_->collection("forum_webhooks", config_.database);
 
-  BsonPtr filter(BCON_NEW("forum_channel_id", BCON_INT64(to_i64(forum_channel_id))),
-                 &bson_destroy);
+  BsonPtr filter(BCON_NEW("forum_channel_id", BCON_INT64(to_i64(forum_channel_id))), &bson_destroy);
   CursorPtr cur(mongoc_collection_find_with_opts(coll.get(), filter.get(), nullptr, nullptr),
                 &mongoc_cursor_destroy);
   const bson_t* doc = nullptr;
@@ -1270,8 +1241,7 @@ void MongoSyncDatabase::delete_forum_webhook(uint64_t forum_channel_id) {
   ensure_ready();
   auto coll = impl_->collection("forum_webhooks", config_.database);
 
-  BsonPtr filter(BCON_NEW("forum_channel_id", BCON_INT64(to_i64(forum_channel_id))),
-                 &bson_destroy);
+  BsonPtr filter(BCON_NEW("forum_channel_id", BCON_INT64(to_i64(forum_channel_id))), &bson_destroy);
   ScopedBson reply;
   bson_error_t err{};
   if (!mongoc_collection_delete_many(coll.get(), filter.get(), nullptr, &reply.doc, &err)) {
@@ -1285,8 +1255,8 @@ std::optional<uint64_t> MongoSyncDatabase::find_discord_tag(uint64_t forum_chann
   ensure_ready();
   auto coll = impl_->collection("tag_mappings", config_.database);
 
-  BsonPtr filter(BCON_NEW("forum_channel_id", BCON_INT64(to_i64(forum_channel_id)),
-                          "github_label", BCON_UTF8(github_label.c_str())),
+  BsonPtr filter(BCON_NEW("forum_channel_id", BCON_INT64(to_i64(forum_channel_id)), "github_label",
+                          BCON_UTF8(github_label.c_str())),
                  &bson_destroy);
   CursorPtr cur(mongoc_collection_find_with_opts(coll.get(), filter.get(), nullptr, nullptr),
                 &mongoc_cursor_destroy);
@@ -1324,20 +1294,20 @@ std::optional<std::string> MongoSyncDatabase::find_github_label(uint64_t forum_c
 }
 
 void MongoSyncDatabase::upsert_tag_mapping(uint64_t forum_channel_id,
-                                             const std::string& github_label,
-                                             uint64_t discord_tag_id) {
+                                           const std::string& github_label,
+                                           uint64_t discord_tag_id) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_ready();
   auto coll = impl_->collection("tag_mappings", config_.database);
 
-  BsonPtr filter(BCON_NEW("forum_channel_id", BCON_INT64(to_i64(forum_channel_id)),
-                          "github_label", BCON_UTF8(github_label.c_str())),
+  BsonPtr filter(BCON_NEW("forum_channel_id", BCON_INT64(to_i64(forum_channel_id)), "github_label",
+                          BCON_UTF8(github_label.c_str())),
                  &bson_destroy);
-  BsonPtr update(BCON_NEW("$set", "{", "discord_tag_id", BCON_INT64(to_i64(discord_tag_id)), "}",
-                          "$setOnInsert", "{", "forum_channel_id",
-                          BCON_INT64(to_i64(forum_channel_id)), "github_label",
-                          BCON_UTF8(github_label.c_str()), "}"),
-                 &bson_destroy);
+  BsonPtr update(
+      BCON_NEW("$set", "{", "discord_tag_id", BCON_INT64(to_i64(discord_tag_id)), "}",
+               "$setOnInsert", "{", "forum_channel_id", BCON_INT64(to_i64(forum_channel_id)),
+               "github_label", BCON_UTF8(github_label.c_str()), "}"),
+      &bson_destroy);
   BsonPtr opts(BCON_NEW("upsert", BCON_BOOL(true)), &bson_destroy);
 
   ScopedBson reply;
@@ -1381,14 +1351,12 @@ void MongoSyncDatabase::save_pending_verification(const PendingVerification& pen
   bson_error_t err{};
   if (!mongoc_collection_update_one(coll.get(), filter.get(), update.get(), opts.get(), &reply.doc,
                                     &err)) {
-    throw_mongo_error(std::string("MongoDB save_pending_verification failed: ") +
-                             err.message);
+    throw_mongo_error(std::string("MongoDB save_pending_verification failed: ") + err.message);
   }
 }
 
 std::optional<PendingVerification> MongoSyncDatabase::consume_pending_verification(
-    const std::string& nonce,
-    int64_t now_epoch_sec) {
+    const std::string& nonce, int64_t now_epoch_sec) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_ready();
   auto coll = impl_->collection("pending_verifications", config_.database);
@@ -1400,8 +1368,7 @@ std::optional<PendingVerification> MongoSyncDatabase::consume_pending_verificati
     bson_error_t err{};
     if (!mongoc_collection_delete_many(coll.get(), purge_filter.get(), nullptr, &purge_reply.doc,
                                        &err)) {
-      throw_mongo_error(std::string("MongoDB purge pending_verifications failed: ") +
-                               err.message);
+      throw_mongo_error(std::string("MongoDB purge pending_verifications failed: ") + err.message);
     }
   }
 
@@ -1412,10 +1379,9 @@ std::optional<PendingVerification> MongoSyncDatabase::consume_pending_verificati
 
   ScopedBson reply;
   bson_error_t err{};
-  if (!mongoc_collection_find_and_modify_with_opts(coll.get(), query.get(), opts.get(),
-                                                   &reply.doc, &err)) {
-    throw_mongo_error(std::string("MongoDB consume_pending_verification failed: ") +
-                             err.message);
+  if (!mongoc_collection_find_and_modify_with_opts(coll.get(), query.get(), opts.get(), &reply.doc,
+                                                   &err)) {
+    throw_mongo_error(std::string("MongoDB consume_pending_verification failed: ") + err.message);
   }
 
   bson_iter_t it;
@@ -1526,8 +1492,7 @@ int64_t MongoSyncDatabase::get_repo_sync_checkpoint(const std::string& repo_full
   }
   bson_error_t err{};
   if (mongoc_cursor_error(cur.get(), &err)) {
-    throw_mongo_error(std::string("MongoDB get_repo_sync_checkpoint failed: ") +
-                             err.message);
+    throw_mongo_error(std::string("MongoDB get_repo_sync_checkpoint failed: ") + err.message);
   }
   return 0;
 }
@@ -1539,18 +1504,17 @@ void MongoSyncDatabase::upsert_repo_sync_checkpoint(const std::string& repo_full
   auto coll = impl_->collection("sync_checkpoints", config_.database);
 
   BsonPtr filter(BCON_NEW("repo_full_name", BCON_UTF8(repo_full_name.c_str())), &bson_destroy);
-  BsonPtr update(BCON_NEW("$max", "{", "last_github_synced_at", BCON_INT64(epoch_sec), "}",
-                          "$setOnInsert", "{", "repo_full_name",
-                          BCON_UTF8(repo_full_name.c_str()), "}"),
-                 &bson_destroy);
+  BsonPtr update(
+      BCON_NEW("$max", "{", "last_github_synced_at", BCON_INT64(epoch_sec), "}", "$setOnInsert",
+               "{", "repo_full_name", BCON_UTF8(repo_full_name.c_str()), "}"),
+      &bson_destroy);
   BsonPtr opts(BCON_NEW("upsert", BCON_BOOL(true)), &bson_destroy);
 
   ScopedBson reply;
   bson_error_t err{};
   if (!mongoc_collection_update_one(coll.get(), filter.get(), update.get(), opts.get(), &reply.doc,
                                     &err)) {
-    throw_mongo_error(std::string("MongoDB upsert_repo_sync_checkpoint failed: ") +
-                             err.message);
+    throw_mongo_error(std::string("MongoDB upsert_repo_sync_checkpoint failed: ") + err.message);
   }
 }
 
@@ -1564,8 +1528,7 @@ void MongoSyncDatabase::delete_thread(uint64_t thread_id) {
     ScopedBson reply;
     bson_error_t err{};
     if (!mongoc_collection_delete_many(msgs.get(), filter.get(), nullptr, &reply.doc, &err)) {
-      throw_mongo_error(std::string("MongoDB delete thread messages failed: ") +
-                               err.message);
+      throw_mongo_error(std::string("MongoDB delete thread messages failed: ") + err.message);
     }
   }
 
@@ -1583,8 +1546,7 @@ void MongoSyncDatabase::delete_message(uint64_t discord_msg_id) {
   ensure_ready();
   auto coll = impl_->collection("synced_messages", config_.database);
 
-  BsonPtr filter(BCON_NEW("discord_message_id", BCON_INT64(to_i64(discord_msg_id))),
-                 &bson_destroy);
+  BsonPtr filter(BCON_NEW("discord_message_id", BCON_INT64(to_i64(discord_msg_id))), &bson_destroy);
   ScopedBson reply;
   bson_error_t err{};
   if (!mongoc_collection_delete_many(coll.get(), filter.get(), nullptr, &reply.doc, &err)) {
@@ -1592,8 +1554,7 @@ void MongoSyncDatabase::delete_message(uint64_t discord_msg_id) {
   }
 }
 
-void MongoSyncDatabase::delete_route(uint64_t guild_id,
-                                     const std::string& repo_full_name,
+void MongoSyncDatabase::delete_route(uint64_t guild_id, const std::string& repo_full_name,
                                      std::optional<EntityType> type) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_ready();
@@ -1658,9 +1619,9 @@ std::optional<OutboxJob> MongoSyncDatabase::claim_next_ready_job(int64_t now_epo
                "]"),
       &bson_destroy);
 
-  CursorPtr cur(mongoc_collection_aggregate(coll.get(), MONGOC_QUERY_NONE, pipeline.get(),
-                                            nullptr, nullptr),
-                &mongoc_cursor_destroy);
+  CursorPtr cur(
+      mongoc_collection_aggregate(coll.get(), MONGOC_QUERY_NONE, pipeline.get(), nullptr, nullptr),
+      &mongoc_cursor_destroy);
   const bson_t* doc = nullptr;
   if (mongoc_cursor_next(cur.get(), &doc)) {
     return doc_to_outbox_job(doc);
@@ -1692,8 +1653,8 @@ size_t MongoSyncDatabase::pending_job_count() {
 
   BsonPtr filter(bson_new(), &bson_destroy);
   bson_error_t err{};
-  const int64_t n = mongoc_collection_count_documents(coll.get(), filter.get(), nullptr, nullptr,
-                                                      nullptr, &err);
+  const int64_t n =
+      mongoc_collection_count_documents(coll.get(), filter.get(), nullptr, nullptr, nullptr, &err);
   if (n < 0) {
     throw_mongo_error(std::string("MongoDB pending_job_count failed: ") + err.message);
   }
@@ -1707,8 +1668,8 @@ size_t MongoSyncDatabase::failed_job_count(int max_attempts) {
 
   BsonPtr filter(BCON_NEW("attempts", "{", "$gte", BCON_INT32(max_attempts), "}"), &bson_destroy);
   bson_error_t err{};
-  const int64_t n = mongoc_collection_count_documents(coll.get(), filter.get(), nullptr, nullptr,
-                                                      nullptr, &err);
+  const int64_t n =
+      mongoc_collection_count_documents(coll.get(), filter.get(), nullptr, nullptr, nullptr, &err);
   if (n < 0) {
     throw_mongo_error(std::string("MongoDB failed_job_count failed: ") + err.message);
   }
@@ -1771,17 +1732,16 @@ void MongoSyncDatabase::upsert_role_permission(const RolePermissionRule& rule) {
   }
 }
 
-void MongoSyncDatabase::delete_role_permission(uint64_t guild_id,
-                                               uint64_t role_id,
+void MongoSyncDatabase::delete_role_permission(uint64_t guild_id, uint64_t role_id,
                                                const std::string& repo_full_name) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_ready();
   auto coll = impl_->collection("role_permissions", config_.database);
 
-  BsonPtr filter(BCON_NEW("guild_id", BCON_INT64(to_i64(guild_id)), "role_id",
-                          BCON_INT64(to_i64(role_id)), "repo_full_name",
-                          BCON_UTF8(repo_full_name.c_str())),
-                 &bson_destroy);
+  BsonPtr filter(
+      BCON_NEW("guild_id", BCON_INT64(to_i64(guild_id)), "role_id", BCON_INT64(to_i64(role_id)),
+               "repo_full_name", BCON_UTF8(repo_full_name.c_str())),
+      &bson_destroy);
   ScopedBson reply;
   bson_error_t err{};
   if (!mongoc_collection_delete_many(coll.get(), filter.get(), nullptr, &reply.doc, &err)) {
@@ -1815,8 +1775,7 @@ std::vector<RolePermissionRule> MongoSyncDatabase::find_role_permissions_by_guil
   }
   bson_error_t err{};
   if (mongoc_cursor_error(cur.get(), &err)) {
-    throw_mongo_error(std::string("MongoDB find_role_permissions_by_guild failed: ") +
-                             err.message);
+    throw_mongo_error(std::string("MongoDB find_role_permissions_by_guild failed: ") + err.message);
   }
   return out;
 }

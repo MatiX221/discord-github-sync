@@ -17,15 +17,13 @@ namespace syncbot {
 class HybridAuthProvider final : public IGitHubAuthProvider {
 public:
   HybridAuthProvider(std::unique_ptr<PatAuthProvider> pat_provider,
-                     std::unique_ptr<GitHubAppAuthProvider> app_provider,
-                     ISyncDatabase& db);
+                     std::unique_ptr<GitHubAppAuthProvider> app_provider, ISyncDatabase& db);
 
   bool supports_mode(AuthMode mode) const noexcept override;
 
-  AuthHeaderResult get_auth_header(
-      const std::string& repo_full_name,
-      std::optional<AuthMode> preferred_mode = std::nullopt,
-      std::optional<int64_t> installation_id = std::nullopt) override;
+  AuthHeaderResult get_auth_header(const std::string& repo_full_name,
+                                   std::optional<AuthMode> preferred_mode = std::nullopt,
+                                   std::optional<int64_t> installation_id = std::nullopt) override;
 
   GitHubAppAuthProvider* app_provider() const noexcept { return app_provider_.get(); }
   PatAuthProvider* pat_provider() const noexcept { return pat_provider_.get(); }

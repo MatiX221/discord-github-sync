@@ -116,23 +116,18 @@ public:
   void reply_autocomplete(const dpp::autocomplete_t& event,
                           const std::vector<dpp::command_option_choice>& choices);
 
-  DiscordThreadCreateResult create_forum_thread(
-      uint64_t forum_channel_id,
-      const std::string& title,
-      const std::string& initial_body,
-      const std::vector<uint64_t>& applied_tags);
+  DiscordThreadCreateResult create_forum_thread(uint64_t forum_channel_id, const std::string& title,
+                                                const std::string& initial_body,
+                                                const std::vector<uint64_t>& applied_tags);
 
-  DiscordSimpleResult edit_thread(uint64_t thread_id,
-                                  uint64_t guild_id,
+  DiscordSimpleResult edit_thread(uint64_t thread_id, uint64_t guild_id,
                                   const std::optional<std::string>& name,
-                                  std::optional<bool> archived,
-                                  std::optional<bool> locked,
+                                  std::optional<bool> archived, std::optional<bool> locked,
                                   const std::optional<std::vector<uint64_t>>& applied_tags);
   DiscordSimpleResult delete_thread(uint64_t thread_id);
 
   DiscordMessageResult post_message(uint64_t thread_id, const std::string& content);
-  DiscordSimpleResult edit_message(uint64_t thread_id,
-                                   uint64_t message_id,
+  DiscordSimpleResult edit_message(uint64_t thread_id, uint64_t message_id,
                                    const std::string& content);
   DiscordSimpleResult delete_message(uint64_t thread_id, uint64_t message_id);
 
@@ -140,22 +135,19 @@ public:
   std::optional<ForumWebhook> get_or_create_forum_webhook(uint64_t forum_channel_id,
                                                           ISyncDatabase& db);
 
-  DiscordMessageResult execute_webhook_in_thread(const ForumWebhook& webhook,
-                                                 uint64_t thread_id,
+  DiscordMessageResult execute_webhook_in_thread(const ForumWebhook& webhook, uint64_t thread_id,
                                                  const std::string& content,
                                                  const std::string& username,
                                                  const std::string& avatar_url,
                                                  const std::string& embed_image_url = "");
 
   DiscordSimpleResult edit_webhook_message_in_thread(const ForumWebhook& webhook,
-                                                     uint64_t thread_id,
-                                                     uint64_t message_id,
+                                                     uint64_t thread_id, uint64_t message_id,
                                                      const std::string& content,
                                                      const std::string& embed_image_url = "");
 
   DiscordSimpleResult delete_webhook_message_in_thread(const ForumWebhook& webhook,
-                                                       uint64_t thread_id,
-                                                       uint64_t message_id);
+                                                       uint64_t thread_id, uint64_t message_id);
 
   std::vector<ForumTagInfo> get_forum_tags(uint64_t forum_channel_id);
   std::optional<uint64_t> create_forum_tag(uint64_t forum_channel_id, const std::string& name);
@@ -170,11 +162,9 @@ public:
   std::optional<std::string> resolve_username(uint64_t user_id) const;
   std::optional<std::string> resolve_channel_name(uint64_t channel_id) const;
   std::optional<std::string> resolve_role_name(uint64_t role_id) const;
-  DiscordMemberContext get_member_context(
-      uint64_t guild_id,
-      uint64_t user_id,
-      bool has_hinted_roles = false,
-      const std::vector<uint64_t>& hinted_roles = {});
+  DiscordMemberContext get_member_context(uint64_t guild_id, uint64_t user_id,
+                                          bool has_hinted_roles = false,
+                                          const std::vector<uint64_t>& hinted_roles = {});
 
   dpp::cluster& cluster() noexcept { return cluster_; }
 

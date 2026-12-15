@@ -51,14 +51,12 @@ public:
   std::vector<ChannelRoute> find_routes_by_guild(uint64_t guild_id) override;
 
   std::optional<SyncedThread> find_thread_by_id(uint64_t thread_id) override;
-  std::optional<SyncedThread> find_thread_by_issue(const std::string& repo_full_name,
-                                                   int number,
+  std::optional<SyncedThread> find_thread_by_issue(const std::string& repo_full_name, int number,
                                                    uint64_t forum_channel_id) override;
   std::vector<SyncedThread> find_threads_by_issue(const std::string& repo_full_name,
                                                   int number) override;
   std::vector<SyncedThread> find_threads_by_forum(uint64_t forum_channel_id) override;
-  std::vector<SyncedThread> find_threads_by_guild(uint64_t guild_id,
-                                                  size_t limit = 50) override;
+  std::vector<SyncedThread> find_threads_by_guild(uint64_t guild_id, size_t limit = 50) override;
   std::vector<SyncedThread> find_open_threads(size_t limit = 200) override;
   void update_thread_last_message(uint64_t thread_id, uint64_t message_id) override;
 
@@ -75,38 +73,32 @@ public:
                                            const std::string& github_label) override;
   std::optional<std::string> find_github_label(uint64_t forum_channel_id,
                                                uint64_t discord_tag_id) override;
-  void upsert_tag_mapping(uint64_t forum_channel_id,
-                          const std::string& github_label,
+  void upsert_tag_mapping(uint64_t forum_channel_id, const std::string& github_label,
                           uint64_t discord_tag_id) override;
 
   void save_pending_verification(const PendingVerification& pending) override;
-  std::optional<PendingVerification> consume_pending_verification(
-      const std::string& nonce, int64_t now_epoch_sec) override;
+  std::optional<PendingVerification> consume_pending_verification(const std::string& nonce,
+                                                                  int64_t now_epoch_sec) override;
 
   void upsert_linked_user(const LinkedGitHubUser& user) override;
   std::optional<LinkedGitHubUser> find_linked_user(uint64_t discord_user_id) override;
   void delete_linked_user(uint64_t discord_user_id) override;
 
   void upsert_role_permission(const RolePermissionRule& rule) override;
-  void delete_role_permission(uint64_t guild_id,
-                              uint64_t role_id,
+  void delete_role_permission(uint64_t guild_id, uint64_t role_id,
                               const std::string& repo_full_name) override;
   std::vector<RolePermissionRule> find_role_permissions_by_guild(uint64_t guild_id) override;
 
   int64_t get_repo_sync_checkpoint(const std::string& repo_full_name) override;
-  void upsert_repo_sync_checkpoint(const std::string& repo_full_name,
-                                   int64_t epoch_sec) override;
+  void upsert_repo_sync_checkpoint(const std::string& repo_full_name, int64_t epoch_sec) override;
 
   void delete_thread(uint64_t thread_id) override;
   void delete_message(uint64_t discord_msg_id) override;
-  void delete_route(uint64_t guild_id,
-                    const std::string& repo_full_name,
+  void delete_route(uint64_t guild_id, const std::string& repo_full_name,
                     std::optional<EntityType> type) override;
-  void delete_binding_if_unused(uint64_t guild_id,
-                                const std::string& repo_full_name) override;
+  void delete_binding_if_unused(uint64_t guild_id, const std::string& repo_full_name) override;
 
-  std::optional<OutboxJob> claim_next_ready_job(int64_t now_epoch_sec,
-                                                int max_attempts) override;
+  std::optional<OutboxJob> claim_next_ready_job(int64_t now_epoch_sec, int max_attempts) override;
   void complete_job(int64_t job_id) override;
   size_t pending_job_count() override;
   size_t failed_job_count(int max_attempts) override;

@@ -23,12 +23,10 @@ struct CliParseResult {
 };
 
 class CliOptions {
- public:
+public:
   static CliParseResult parse(int argc, const char* const* argv);
 
-  static std::optional<int> handle(int argc,
-                                   const char* const* argv,
-                                   std::ostream& out,
+  static std::optional<int> handle(int argc, const char* const* argv, std::ostream& out,
                                    std::ostream& err);
 
   static std::string format_help(std::string_view program_name);

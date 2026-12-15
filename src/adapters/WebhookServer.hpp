@@ -23,11 +23,8 @@ using OAuthCallbackHandler =
 
 class WebhookServer {
 public:
-  WebhookServer(std::string host,
-                uint16_t port,
-                std::string webhook_secret,
-                SyncEventHandler event_handler,
-                OAuthCallbackHandler oauth_handler);
+  WebhookServer(std::string host, uint16_t port, std::string webhook_secret,
+                SyncEventHandler event_handler, OAuthCallbackHandler oauth_handler);
   ~WebhookServer();
 
   WebhookServer(const WebhookServer&) = delete;
