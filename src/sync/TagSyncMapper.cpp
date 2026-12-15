@@ -48,45 +48,53 @@ std::vector<uint64_t> TagSyncMapper::github_labels_to_discord_tags(
       break;
     }
 
-    std::optional<uint64_t> tag_id = db_.find_discord_tag(forum_channel_id, label);
+    uint64_t resolved_tag_id = 0;
+    bool has_tag = false;
+    if (const auto db_tag = db_.find_discord_tag(forum_channel_id, label)) {
+      resolved_tag_id = *db_tag;
+      has_tag = true;
+    }
     const std::string lower_label = to_lower_ascii(label);
     const std::string lower_truncated = to_lower_ascii(truncate_tag_name(label));
 
-    if (tag_id.has_value() && !existing_forum_tags.empty()) {
+    if (has_tag && !existing_forum_tags.empty()) {
       const bool still_present =
           std::any_of(existing_forum_tags.begin(), existing_forum_tags.end(),
-                      [id = *tag_id](const ForumTagInfo& t) { return t.id == id; });
+                      [resolved_tag_id](const ForumTagInfo& t) { return t.id == resolved_tag_id; });
       if (!still_present) {
-        tag_id.reset();
+        has_tag = false;
+        resolved_tag_id = 0;
       }
     }
 
-    if (!tag_id.has_value()) {
+    if (!has_tag) {
       for (const auto& existing : existing_forum_tags) {
         const std::string existing_lower = to_lower_ascii(existing.name);
         if (existing_lower == lower_label || existing_lower == lower_truncated) {
-          tag_id = existing.id;
-          db_.upsert_tag_mapping(forum_channel_id, label, *tag_id);
+          resolved_tag_id = existing.id;
+          has_tag = true;
+          db_.upsert_tag_mapping(forum_channel_id, label, resolved_tag_id);
           break;
         }
       }
     }
 
-    if (!tag_id.has_value() && create_tag_fn && forum_tag_count < kMaxForumTags) {
+    if (!has_tag && create_tag_fn && forum_tag_count < kMaxForumTags) {
       if (auto created = create_tag_fn(forum_channel_id, truncate_tag_name(label))) {
-        tag_id = *created;
+        resolved_tag_id = *created;
+        has_tag = true;
         ++forum_tag_count;
-        db_.upsert_tag_mapping(forum_channel_id, label, *tag_id);
+        db_.upsert_tag_mapping(forum_channel_id, label, resolved_tag_id);
         Logger::info("[tags] Created forum tag '" + truncate_tag_name(label) + "' in forum " +
                      std::to_string(forum_channel_id));
       }
-    } else if (!tag_id.has_value() && create_tag_fn && forum_tag_count >= kMaxForumTags) {
+    } else if (!has_tag && create_tag_fn && forum_tag_count >= kMaxForumTags) {
       Logger::warn("[tags] Forum " + std::to_string(forum_channel_id) +
                    " reached 20-tag limit; skipping label '" + label + "'");
     }
 
-    if (tag_id.has_value() && std::find(result.begin(), result.end(), *tag_id) == result.end()) {
-      result.push_back(*tag_id);
+    if (has_tag && std::find(result.begin(), result.end(), resolved_tag_id) == result.end()) {
+      result.push_back(resolved_tag_id);
     }
   }
 
