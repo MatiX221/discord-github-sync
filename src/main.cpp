@@ -17,6 +17,7 @@
 #include "auth/GitHubAppAuthProvider.hpp"
 #include "auth/HybridAuthProvider.hpp"
 #include "auth/PatAuthProvider.hpp"
+#include "cli/CliOptions.hpp"
 #include "config/AppConfig.hpp"
 #include "config/ConfigLoader.hpp"
 #include "logging/Logger.hpp"
@@ -27,22 +28,32 @@
 #include "sync/OutboxWorker.hpp"
 #include "sync/SyncCoordinator.hpp"
 #include "sync/TagSyncMapper.hpp"
+#include "version.hpp"
 
 namespace {
 
 std::atomic<bool> g_shutdown_requested{false};
 std::atomic<bool> g_restart_requested{false};
+std::atomic<int> g_shutdown_signal{0};
 std::atomic<int> g_missed_ack_streak{0};
 
 constexpr int kMaxMissedAckStreakBeforeRestart = 5;
 
-void signal_handler(int /*signum*/) {
+void signal_handler(int signum) {
+  g_shutdown_signal.store(signum);
   g_shutdown_requested.store(true);
 }
 
 }  // namespace
 
-int main() {
+int main(int argc, char* argv[]) {
+  std::cout << std::unitbuf;
+  std::cerr << std::unitbuf;
+
+  if (const auto exit_code = syncbot::CliOptions::handle(argc, argv, std::cout, std::cerr)) {
+    return *exit_code;
+  }
+
   std::signal(SIGINT, signal_handler);
   std::signal(SIGTERM, signal_handler);
 
@@ -54,6 +65,9 @@ int main() {
     syncbot::Logger::init(config.log_level, config.log_file, max_log_bytes);
     logger_initialized = true;
 
+    syncbot::Logger::info(std::string("Starting discord-github-sync ") +
+                          std::string(syncbot::build_info::PROJECT_VERSION) + " (" +
+                          std::string(syncbot::build_info::GIT_COMMIT_SHA) + ")");
     syncbot::Logger::info(std::string("Logging initialized (level=") +
                           syncbot::log_level_to_string(config.log_level) + ", file=" +
                           (config.log_file.has_value() ? config.log_file->string() : "disabled") +
@@ -150,7 +164,15 @@ int main() {
       std::this_thread::sleep_for(std::chrono::milliseconds(250));
     }
 
-    syncbot::Logger::info("Shutting down gracefully...");
+    const int shutdown_signal = g_shutdown_signal.load();
+    if (g_restart_requested.load()) {
+      syncbot::Logger::warn("Shutting down for restart due to gateway watchdog...");
+    } else if (shutdown_signal != 0) {
+      syncbot::Logger::info("Received signal " + std::to_string(shutdown_signal) +
+                            ", shutting down gracefully...");
+    } else {
+      syncbot::Logger::info("Shutting down gracefully...");
+    }
     coordinator.stop_recovery();
     webhook_server.stop();
     outbox_worker.stop();

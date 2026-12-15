@@ -107,6 +107,47 @@ void test_config_loader() {
     threw = true;
   }
   assert(threw);
+
+  auto expect_load_throws = [](const char* label) {
+    bool did_throw = false;
+    try {
+      (void)syncbot::ConfigLoader::load();
+    } catch (const std::runtime_error&) {
+      did_throw = true;
+    }
+    if (!did_throw) {
+      std::cerr << "Expected ConfigLoader::load() to throw for: " << label << "\n";
+      assert(false);
+    }
+  };
+
+  set_env("PORT", "8080");
+  set_env("DISCORD_TOKEN", "   ");
+  expect_load_throws("blank DISCORD_TOKEN");
+  set_env("DISCORD_TOKEN", "disc_tok");
+
+  set_env("GITHUB_WEBHOOK_SECRET", "\t ");
+  expect_load_throws("blank GITHUB_WEBHOOK_SECRET");
+  set_env("GITHUB_WEBHOOK_SECRET", "wh_sec");
+
+  set_env("WEBHOOK_HOST", "   ");
+  expect_load_throws("blank WEBHOOK_HOST");
+  set_env("WEBHOOK_HOST", nullptr);
+
+  set_env("PORT", "0");
+  expect_load_throws("zero PORT");
+  set_env("PORT", "8080");
+
+  set_env("OUTBOX_MAX_RETRIES", "0");
+  expect_load_throws("zero OUTBOX_MAX_RETRIES");
+  set_env("OUTBOX_MAX_RETRIES", nullptr);
+
+  set_env("GITHUB_PAT", nullptr);
+  expect_load_throws("missing GitHub auth");
+
+  set_env("GITHUB_APP_ID", "123456");
+  expect_load_throws("incomplete GitHub App config");
+  set_env("GITHUB_APP_ID", nullptr);
 }
 
 void test_webhook_signature() {
