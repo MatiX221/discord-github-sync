@@ -1,4 +1,4 @@
-name: Publish Docker Image
+name: Release & Publish Docker Image
 
 on:
   push:
@@ -22,8 +22,9 @@ on:
           - 'false'
 
 permissions:
-  contents: read
+  contents: write
   packages: write
+  id-token: write
 
 jobs:
   build-and-push:
@@ -74,6 +75,7 @@ jobs:
           fi
 
           git checkout --detach "${RESOLVED_SHA}"
+          SHORT_SHA="$(git rev-parse --short "${RESOLVED_SHA}")"
 
           DOCKER_TAG="${TARGET_REF//\//-}"
           TAGS="${IMAGE}:${DOCKER_TAG}"
@@ -99,6 +101,7 @@ jobs:
             echo "image=${IMAGE}"
             echo "target_ref=${TARGET_REF}"
             echo "commit_sha=${RESOLVED_SHA}"
+            echo "short_sha=${SHORT_SHA}"
             echo "tags=${TAGS}"
             echo "version=${DOCKER_TAG#v}"
           } >> "${GITHUB_OUTPUT}"
@@ -122,8 +125,13 @@ jobs:
           context: .
           push: true
           tags: ${{ steps.meta.outputs.tags }}
+          build-args: |
+            PROJECT_VERSION=${{ steps.meta.outputs.version }}
+            GIT_COMMIT_SHA=${{ steps.meta.outputs.short_sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+          provenance: true
+          sbom: true
           labels: |
             org.opencontainers.image.title=Discord GitHub Sync
             org.opencontainers.image.description=Bidirectional C++20 sync between GitHub Issues/PRs and Discord Forum channels
@@ -131,3 +139,27 @@ jobs:
             org.opencontainers.image.revision=${{ steps.meta.outputs.commit_sha }}
             org.opencontainers.image.version=${{ steps.meta.outputs.version }}
             org.opencontainers.image.licenses=GPL-3.0
+
+      - name: Create GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+          TARGET_SHA: ${{ steps.meta.outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            echo "Release ${TAG_NAME} already exists; skipping creation."
+            exit 0
+          fi
+
+          EXTRA_ARGS=()
+          if [[ "${TAG_NAME}" == *-* ]]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
+
+          gh release create "${TAG_NAME}" \
+            --target "${TARGET_SHA}" \
+            --title "${TAG_NAME}" \
+            --generate-notes \
+            "${EXTRA_ARGS[@]}"

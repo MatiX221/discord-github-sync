@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: GCC Debug (-Werror) & Release
+    runs-on: ubuntu-latest
+
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 2G
+      CCACHE_COMPILERCHECK: content
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            ccache \
+            cmake \
+            libbson-dev \
+            libmariadb-dev \
+            libmongoc-dev \
+            libpq-dev \
+            libsqlite3-dev \
+            libssl-dev \
+            ninja-build \
+            pkg-config \
+            zlib1g-dev
+
+      - name: Restore ccache and FetchContent dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            .ccache
+            build/ci/_deps
+            build/release/_deps
+          key: ${{ runner.os }}-gcc-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-gcc-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json') }}-
+            ${{ runner.os }}-gcc-
+
+      - name: Configure and build Debug (-Werror)
+        run: |
+          cmake --preset ci \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build --preset ci -j"$(nproc)"
+
+      - name: Run unit tests (CTest) and CLI smoke check
+        run: |
+          ctest --preset ci --output-on-failure
+          ./build/ci/discord-github-sync --version
+          ./build/ci/discord-github-sync --help >/dev/null
+
+      - name: Configure and build Release
+        run: |
+          cmake --preset release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build --preset release -j"$(nproc)"
+          ./build/release/discord-github-sync --version
+
+      - name: Show ccache statistics
+        if: always()
+        run: ccache -s
