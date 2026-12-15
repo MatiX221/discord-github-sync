@@ -160,7 +160,7 @@ When a Discord server has only **one** bound repository, `repo` options are auto
 
 | Command | Options | Permissions | Description |
 | --- | --- | --- | --- |
-| `/bind` | `repo`, `[issues_channel]`, `[prs_channel]`, `[auth]` | `manage_bindings` (Admin default) | Links a GitHub `owner/repo` to Forum channel(s). App mode sends an ephemeral OAuth verification link; PAT mode verifies host token write access directly. |
+| `/bind` | `repo`, `[issues_channel]`, `[prs_channel]`, `[auth]` *(when both App & PAT enabled)* | `manage_bindings` (Admin default) | Links a GitHub `owner/repo` to Forum channel(s). App mode sends an ephemeral OAuth verification link; PAT mode verifies host token write access directly. |
 | `/unbind` | `[repo]`, `[channel]`, `[target: all \| issues \| prs]`, `[cleanup: keep \| archive \| delete]` | `manage_bindings` (Admin default) | Removes Issues, PRs, or all routes for a repo/Forum channel. Supports keeping threads paused (`keep`, default), archiving/locking them (`archive`), or deleting them (`delete`). Re-binding kept/archived routes resyncs with GitHub. |
 | `/link` | `[action: connect \| status \| unlink]` | Everyone | Connects your GitHub account via OAuth so your Discord issues and replies post natively under your GitHub profile. |
 | `/create` | `title`, `[body]`, `[status]`, `[repo]` | `create_issues` (`@everyone` default) | Opens a new GitHub Issue and creates its paired Discord Forum thread (response stays ephemeral to you). |

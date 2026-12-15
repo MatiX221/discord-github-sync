@@ -563,12 +563,15 @@ void SyncCoordinator::on_ready(const dpp::ready_t& /*event*/) {
               .add_channel_type(dpp::CHANNEL_FORUM))
       .add_option(dpp::command_option(dpp::co_channel, "prs_channel",
                                       "Forum channel for Pull Requests", false)
-                      .add_channel_type(dpp::CHANNEL_FORUM))
-      .add_option(
-          dpp::command_option(dpp::co_string, "auth", "Authentication mode", false)
-              .add_choice(
-                  dpp::command_option_choice("GitHub App (OAuth verified)", std::string("app")))
-              .add_choice(dpp::command_option_choice("PAT (host token)", std::string("pat"))));
+                      .add_channel_type(dpp::CHANNEL_FORUM));
+  if (auth_provider_.supports_mode(AuthMode::GitHubApp) &&
+      auth_provider_.supports_mode(AuthMode::Pat)) {
+    bind_cmd.add_option(
+        dpp::command_option(dpp::co_string, "auth", "Authentication mode", false)
+            .add_choice(
+                dpp::command_option_choice("GitHub App (OAuth verified)", std::string("app")))
+            .add_choice(dpp::command_option_choice("PAT (host token)", std::string("pat"))));
+  }
 
   dpp::slashcommand unbind_cmd("unbind", "Unbind a GitHub repository or Forum channel route",
                                app_id);
@@ -2581,13 +2584,18 @@ void SyncCoordinator::handle_ranks_command(const dpp::slashcommand_t& event) {
 
 void SyncCoordinator::handle_help_command(const dpp::slashcommand_t& event) {
   const auto cmd_filter = get_opt_string(event, "command");
+  const bool both_auth = auth_provider_.supports_mode(AuthMode::GitHubApp) &&
+                         auth_provider_.supports_mode(AuthMode::Pat);
   std::string msg;
 
   if (!cmd_filter.has_value()) {
     msg =
-        "**GitHub ↔ Discord Sync Bot Help**\n\n"
-        "**Configuration & Sync Commands** *(governed by `/ranks`, Server Admin by default)*\n"
-        "• `/bind repo:<owner/repo> [issues_channel] [prs_channel] [auth]` — Link a repo to Forum "
+        std::string(
+            "**GitHub ↔ Discord Sync Bot Help**\n\n"
+            "**Configuration & Sync Commands** *(governed by `/ranks`, Server Admin by default)*\n"
+            "• `/bind repo:<owner/repo> [issues_channel] [prs_channel]") +
+        (both_auth ? " [auth]" : "") +
+        "` — Link a repo to Forum "
         "channel(s) for Issues, PRs, or both.\n"
         "• `/unbind [repo] [channel] [target] [cleanup]` — Remove Issue, PR, or all routes (`keep` "
         "pauses sync, `archive` archives/locks threads, `delete` deletes Discord threads).\n"
@@ -2613,12 +2621,13 @@ void SyncCoordinator::handle_help_command(const dpp::slashcommand_t& event) {
         "• Creating a post in an Issues-enabled Forum creates a GitHub Issue; edits, deletions, "
         "closures, duplicates, and Forum tags ↔ GitHub labels stay mirrored.";
   } else if (*cmd_filter == "bind") {
-    msg =
-        "**/bind** `repo:<owner/repo>` `[issues_channel:#forum]` `[prs_channel:#forum]` "
-        "`[auth:app|pat]`\n"
-        "Links a repository to separate Forum channels (one for Issues, one for PRs) or the same "
-        "Forum channel for both. In GitHub App mode, you'll get a private OAuth link to verify "
-        "write access. Requires `manage_bindings` (or Server Admin).";
+    msg = std::string(
+              "**/bind** `repo:<owner/repo>` `[issues_channel:#forum]` `[prs_channel:#forum]`") +
+          (both_auth ? " `[auth:app|pat]`" : "") +
+          "\nLinks a repository to separate Forum channels (one for Issues, one for PRs) or the "
+          "same "
+          "Forum channel for both. In GitHub App mode, you'll get a private OAuth link to verify "
+          "write access. Requires `manage_bindings` (or Server Admin).";
   } else if (*cmd_filter == "unbind") {
     msg =
         "**/unbind** `[repo:<owner/repo>]` `[channel:#forum]` `[target:all|issues|prs]` "
