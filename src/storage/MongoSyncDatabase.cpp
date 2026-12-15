@@ -233,6 +233,8 @@ SyncedMessage doc_to_message(const bson_t* doc) {
 OutboxJob doc_to_outbox_job(const bson_t* doc) {
   OutboxJob job;
   job.id = get_i64(doc, "id");
+  job.guild_id = get_u64(doc, "guild_id");
+  job.repo_full_name = get_str(doc, "repo_full_name");
   job.ordering_key = get_str(doc, "ordering_key");
   job.platform = target_platform_from_string(get_str(doc, "platform"));
   job.action = outbox_action_from_string(get_str(doc, "action"));
@@ -242,6 +244,55 @@ OutboxJob doc_to_outbox_job(const bson_t* doc) {
   job.last_error = get_str(doc, "last_error");
   job.created_at = get_i64(doc, "created_at");
   return job;
+}
+
+std::string escape_mongo_regex(std::string_view input) {
+  std::string out = "^";
+  out.reserve(input.size() + 8);
+  for (char c : input) {
+    switch (c) {
+      case '.':
+      case '^':
+      case '$':
+      case '*':
+      case '+':
+      case '?':
+      case '(':
+      case ')':
+      case '[':
+      case ']':
+      case '{':
+      case '}':
+      case '|':
+      case '\\':
+        out.push_back('\\');
+        break;
+      default:
+        break;
+    }
+    out.push_back(c);
+  }
+  out.push_back('$');
+  return out;
+}
+
+BsonPtr build_outbox_filter(std::optional<int> min_attempts, std::optional<uint64_t> guild_id,
+                            const std::optional<std::string>& repo_full_name) {
+  BsonPtr filter(bson_new(), &bson_destroy);
+  if (min_attempts.has_value()) {
+    bson_t sub;
+    bson_append_document_begin(filter.get(), "attempts", -1, &sub);
+    bson_append_int32(&sub, "$gte", -1, *min_attempts);
+    bson_append_document_end(filter.get(), &sub);
+  }
+  if (guild_id.has_value()) {
+    bson_append_int64(filter.get(), "guild_id", -1, to_i64(*guild_id));
+  }
+  if (repo_full_name.has_value()) {
+    const std::string pattern = escape_mongo_regex(*repo_full_name);
+    bson_append_regex(filter.get(), "repo_full_name", -1, pattern.c_str(), "i");
+  }
+  return filter;
 }
 
 }  // namespace
@@ -330,6 +381,7 @@ void MongoSyncDatabase::create_indexes_locked() {
       {"outbox_jobs", "uq_outbox_id", true, {{"id", 1}}},
       {"outbox_jobs", "idx_outbox_order", false, {{"ordering_key", 1}, {"id", 1}}},
       {"outbox_jobs", "idx_outbox_ready", false, {{"next_run_at", 1}, {"id", 1}}},
+      {"outbox_jobs", "idx_outbox_guild_repo", false, {{"guild_id", 1}, {"repo_full_name", 1}}},
       {"role_permissions",
        "uq_guild_role_repo",
        true,
@@ -646,6 +698,8 @@ int64_t MongoSyncDatabase::insert(const OutboxJob& job) {
   auto coll = impl_->collection("outbox_jobs", config_.database);
   BsonPtr doc(bson_new(), &bson_destroy);
   bson_append_int64(doc.get(), "id", -1, new_id);
+  bson_append_int64(doc.get(), "guild_id", -1, to_i64(job.guild_id));
+  append_std_str(doc.get(), "repo_full_name", job.repo_full_name);
   append_std_str(doc.get(), "ordering_key", job.ordering_key);
   append_std_str(doc.get(), "platform", target_platform_to_string(job.platform));
   append_std_str(doc.get(), "action", outbox_action_to_string(job.action));
@@ -1646,12 +1700,13 @@ void MongoSyncDatabase::complete_job(int64_t job_id) {
   }
 }
 
-size_t MongoSyncDatabase::pending_job_count() {
+size_t MongoSyncDatabase::pending_job_count(std::optional<uint64_t> guild_id,
+                                            const std::optional<std::string>& repo_full_name) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_ready();
   auto coll = impl_->collection("outbox_jobs", config_.database);
 
-  BsonPtr filter(bson_new(), &bson_destroy);
+  BsonPtr filter = build_outbox_filter(std::nullopt, guild_id, repo_full_name);
   bson_error_t err{};
   const int64_t n =
       mongoc_collection_count_documents(coll.get(), filter.get(), nullptr, nullptr, nullptr, &err);
@@ -1661,12 +1716,13 @@ size_t MongoSyncDatabase::pending_job_count() {
   return static_cast<size_t>(n);
 }
 
-size_t MongoSyncDatabase::failed_job_count(int max_attempts) {
+size_t MongoSyncDatabase::failed_job_count(int max_attempts, std::optional<uint64_t> guild_id,
+                                           const std::optional<std::string>& repo_full_name) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_ready();
   auto coll = impl_->collection("outbox_jobs", config_.database);
 
-  BsonPtr filter(BCON_NEW("attempts", "{", "$gte", BCON_INT32(max_attempts), "}"), &bson_destroy);
+  BsonPtr filter = build_outbox_filter(max_attempts, guild_id, repo_full_name);
   bson_error_t err{};
   const int64_t n =
       mongoc_collection_count_documents(coll.get(), filter.get(), nullptr, nullptr, nullptr, &err);
@@ -1676,12 +1732,14 @@ size_t MongoSyncDatabase::failed_job_count(int max_attempts) {
   return static_cast<size_t>(n);
 }
 
-std::vector<OutboxJob> MongoSyncDatabase::find_failed_jobs(int max_attempts, size_t limit) {
+std::vector<OutboxJob> MongoSyncDatabase::find_failed_jobs(
+    int max_attempts, size_t limit, std::optional<uint64_t> guild_id,
+    const std::optional<std::string>& repo_full_name) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_ready();
   auto coll = impl_->collection("outbox_jobs", config_.database);
 
-  BsonPtr filter(BCON_NEW("attempts", "{", "$gte", BCON_INT32(max_attempts), "}"), &bson_destroy);
+  BsonPtr filter = build_outbox_filter(max_attempts, guild_id, repo_full_name);
   BsonPtr opts(BCON_NEW("sort", "{", "id", BCON_INT32(-1), "}", "limit",
                         BCON_INT64(static_cast<int64_t>(limit))),
                &bson_destroy);
@@ -1697,6 +1755,131 @@ std::vector<OutboxJob> MongoSyncDatabase::find_failed_jobs(int max_attempts, siz
     throw_mongo_error(std::string("MongoDB find_failed_jobs failed: ") + err.message);
   }
   return out;
+}
+
+std::vector<OutboxJob> MongoSyncDatabase::find_jobs_without_metadata(size_t limit) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  ensure_ready();
+  auto coll = impl_->collection("outbox_jobs", config_.database);
+
+  BsonPtr filter(
+      BCON_NEW("$or", "[", "{", "guild_id", BCON_INT64(0), "}", "{", "guild_id", "{", "$exists",
+               BCON_BOOL(false), "}", "}", "{", "repo_full_name", BCON_UTF8(""), "}", "{",
+               "repo_full_name", "{", "$exists", BCON_BOOL(false), "}", "}", "]"),
+      &bson_destroy);
+  BsonPtr opts(BCON_NEW("sort", "{", "id", BCON_INT32(1), "}", "limit",
+                        BCON_INT64(static_cast<int64_t>(limit))),
+               &bson_destroy);
+  CursorPtr cur(mongoc_collection_find_with_opts(coll.get(), filter.get(), opts.get(), nullptr),
+                &mongoc_cursor_destroy);
+  std::vector<OutboxJob> out;
+  const bson_t* doc = nullptr;
+  while (mongoc_cursor_next(cur.get(), &doc)) {
+    out.push_back(doc_to_outbox_job(doc));
+  }
+  bson_error_t err{};
+  if (mongoc_cursor_error(cur.get(), &err)) {
+    throw_mongo_error(std::string("MongoDB find_jobs_without_metadata failed: ") + err.message);
+  }
+  return out;
+}
+
+void MongoSyncDatabase::update_job_metadata(int64_t job_id, uint64_t guild_id,
+                                            const std::string& repo_full_name) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  ensure_ready();
+  auto coll = impl_->collection("outbox_jobs", config_.database);
+
+  BsonPtr filter(BCON_NEW("id", BCON_INT64(job_id)), &bson_destroy);
+  BsonPtr set_doc(bson_new(), &bson_destroy);
+  if (guild_id != 0) {
+    bson_append_int64(set_doc.get(), "guild_id", -1, to_i64(guild_id));
+  }
+  if (!repo_full_name.empty()) {
+    append_std_str(set_doc.get(), "repo_full_name", repo_full_name);
+  }
+  if (bson_empty(set_doc.get())) {
+    return;
+  }
+
+  BsonPtr update(bson_new(), &bson_destroy);
+  bson_append_document(update.get(), "$set", -1, set_doc.get());
+  ScopedBson reply;
+  bson_error_t err{};
+  if (!mongoc_collection_update_one(coll.get(), filter.get(), update.get(), nullptr, &reply.doc,
+                                    &err)) {
+    throw_mongo_error(std::string("MongoDB update_job_metadata failed: ") + err.message);
+  }
+}
+
+bool MongoSyncDatabase::retry_failed_job(int64_t job_id, uint64_t guild_id, int max_attempts) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  ensure_ready();
+  auto coll = impl_->collection("outbox_jobs", config_.database);
+
+  BsonPtr filter(BCON_NEW("id", BCON_INT64(job_id), "guild_id", BCON_INT64(to_i64(guild_id)),
+                          "attempts", "{", "$gte", BCON_INT32(max_attempts), "}"),
+                 &bson_destroy);
+  BsonPtr update(BCON_NEW("$set", "{", "attempts", BCON_INT32(0), "next_run_at", BCON_INT64(0),
+                          "last_error", BCON_UTF8(""), "}"),
+                 &bson_destroy);
+  ScopedBson reply;
+  bson_error_t err{};
+  if (!mongoc_collection_update_one(coll.get(), filter.get(), update.get(), nullptr, &reply.doc,
+                                    &err)) {
+    throw_mongo_error(std::string("MongoDB retry_failed_job failed: ") + err.message);
+  }
+  return get_i64(&reply.doc, "modifiedCount") > 0;
+}
+
+size_t MongoSyncDatabase::retry_failed_jobs(uint64_t guild_id, int max_attempts,
+                                            const std::optional<std::string>& repo_full_name) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  ensure_ready();
+  auto coll = impl_->collection("outbox_jobs", config_.database);
+
+  BsonPtr filter = build_outbox_filter(max_attempts, guild_id, repo_full_name);
+  BsonPtr update(BCON_NEW("$set", "{", "attempts", BCON_INT32(0), "next_run_at", BCON_INT64(0),
+                          "last_error", BCON_UTF8(""), "}"),
+                 &bson_destroy);
+  ScopedBson reply;
+  bson_error_t err{};
+  if (!mongoc_collection_update_many(coll.get(), filter.get(), update.get(), nullptr, &reply.doc,
+                                     &err)) {
+    throw_mongo_error(std::string("MongoDB retry_failed_jobs failed: ") + err.message);
+  }
+  return static_cast<size_t>(std::max<int64_t>(0, get_i64(&reply.doc, "modifiedCount")));
+}
+
+bool MongoSyncDatabase::delete_failed_job(int64_t job_id, uint64_t guild_id, int max_attempts) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  ensure_ready();
+  auto coll = impl_->collection("outbox_jobs", config_.database);
+
+  BsonPtr filter(BCON_NEW("id", BCON_INT64(job_id), "guild_id", BCON_INT64(to_i64(guild_id)),
+                          "attempts", "{", "$gte", BCON_INT32(max_attempts), "}"),
+                 &bson_destroy);
+  ScopedBson reply;
+  bson_error_t err{};
+  if (!mongoc_collection_delete_one(coll.get(), filter.get(), nullptr, &reply.doc, &err)) {
+    throw_mongo_error(std::string("MongoDB delete_failed_job failed: ") + err.message);
+  }
+  return get_i64(&reply.doc, "deletedCount") > 0;
+}
+
+size_t MongoSyncDatabase::delete_failed_jobs(uint64_t guild_id, int max_attempts,
+                                             const std::optional<std::string>& repo_full_name) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  ensure_ready();
+  auto coll = impl_->collection("outbox_jobs", config_.database);
+
+  BsonPtr filter = build_outbox_filter(max_attempts, guild_id, repo_full_name);
+  ScopedBson reply;
+  bson_error_t err{};
+  if (!mongoc_collection_delete_many(coll.get(), filter.get(), nullptr, &reply.doc, &err)) {
+    throw_mongo_error(std::string("MongoDB delete_failed_jobs failed: ") + err.message);
+  }
+  return static_cast<size_t>(std::max<int64_t>(0, get_i64(&reply.doc, "deletedCount")));
 }
 
 void MongoSyncDatabase::upsert_role_permission(const RolePermissionRule& rule) {

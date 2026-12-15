@@ -112,9 +112,26 @@ public:
   virtual std::optional<OutboxJob> claim_next_ready_job(int64_t now_epoch_sec,
                                                         int max_attempts) = 0;
   virtual void complete_job(int64_t job_id) = 0;
-  virtual size_t pending_job_count() = 0;
-  virtual size_t failed_job_count(int max_attempts) = 0;
-  virtual std::vector<OutboxJob> find_failed_jobs(int max_attempts, size_t limit = 5) = 0;
+  virtual size_t pending_job_count(
+      std::optional<uint64_t> guild_id = std::nullopt,
+      const std::optional<std::string>& repo_full_name = std::nullopt) = 0;
+  virtual size_t failed_job_count(
+      int max_attempts, std::optional<uint64_t> guild_id = std::nullopt,
+      const std::optional<std::string>& repo_full_name = std::nullopt) = 0;
+  virtual std::vector<OutboxJob> find_failed_jobs(
+      int max_attempts, size_t limit = 5, std::optional<uint64_t> guild_id = std::nullopt,
+      const std::optional<std::string>& repo_full_name = std::nullopt) = 0;
+  virtual std::vector<OutboxJob> find_jobs_without_metadata(size_t limit = 200) = 0;
+  virtual void update_job_metadata(int64_t job_id, uint64_t guild_id,
+                                   const std::string& repo_full_name) = 0;
+  virtual bool retry_failed_job(int64_t job_id, uint64_t guild_id, int max_attempts) = 0;
+  virtual size_t retry_failed_jobs(
+      uint64_t guild_id, int max_attempts,
+      const std::optional<std::string>& repo_full_name = std::nullopt) = 0;
+  virtual bool delete_failed_job(int64_t job_id, uint64_t guild_id, int max_attempts) = 0;
+  virtual size_t delete_failed_jobs(
+      uint64_t guild_id, int max_attempts,
+      const std::optional<std::string>& repo_full_name = std::nullopt) = 0;
 };
 
 }  // namespace syncbot

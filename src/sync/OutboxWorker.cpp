@@ -77,9 +77,16 @@ void OutboxWorker::notify() {
   wake_cv_.notify_one();
 }
 
+void OutboxWorker::set_metadata_resolver(JobMetadataResolverFn resolver) {
+  metadata_resolver_ = std::move(resolver);
+}
+
 int64_t OutboxWorker::enqueue(const std::string& ordering_key, TargetPlatform platform,
-                              OutboxAction action, const std::string& payload_json) {
+                              OutboxAction action, const std::string& payload_json,
+                              uint64_t guild_id, const std::string& repo_full_name) {
   OutboxJob job;
+  job.guild_id = guild_id;
+  job.repo_full_name = repo_full_name;
   job.ordering_key = ordering_key;
   job.platform = platform;
   job.action = action;
@@ -88,10 +95,15 @@ int64_t OutboxWorker::enqueue(const std::string& ordering_key, TargetPlatform pl
   job.next_run_at = 0;
   job.created_at = current_epoch_seconds();
 
+  if (metadata_resolver_ && (job.guild_id == 0 || job.repo_full_name.empty())) {
+    metadata_resolver_(job, job.guild_id, job.repo_full_name);
+  }
+
   const int64_t id = db_.insert(job);
   Logger::debug("[outbox] Enqueued job #" + std::to_string(id) + " (" +
                 outbox_action_to_string(action) + " -> " + target_platform_to_string(platform) +
-                ", key=" + ordering_key + ")");
+                ", key=" + ordering_key + ", guild=" + std::to_string(job.guild_id) +
+                (job.repo_full_name.empty() ? "" : ", repo=" + job.repo_full_name) + ")");
   notify();
   return id;
 }

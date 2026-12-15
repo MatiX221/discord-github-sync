@@ -37,6 +37,8 @@ struct JobExecutionResult {
 };
 
 using JobExecutorFn = std::function<JobExecutionResult(const OutboxJob&)>;
+using JobMetadataResolverFn =
+    std::function<void(const OutboxJob&, uint64_t& guild_id, std::string& repo_full_name)>;
 
 class OutboxWorker {
 public:
@@ -50,9 +52,11 @@ public:
   void start();
   void stop();
   void notify();
+  void set_metadata_resolver(JobMetadataResolverFn resolver);
 
   int64_t enqueue(const std::string& ordering_key, TargetPlatform platform, OutboxAction action,
-                  const std::string& payload_json);
+                  const std::string& payload_json, uint64_t guild_id = 0,
+                  const std::string& repo_full_name = "");
 
   static int64_t compute_backoff_seconds(int attempts, std::optional<int64_t> retry_after_seconds);
 
@@ -62,6 +66,7 @@ private:
 
   ISyncDatabase& db_;
   JobExecutorFn executor_;
+  JobMetadataResolverFn metadata_resolver_;
   int max_retries_;
   int poll_interval_ms_;
 

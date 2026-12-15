@@ -95,6 +95,7 @@ private:
   void handle_mark_command(const dpp::slashcommand_t& event);
   void handle_close_or_reopen_command(const dpp::slashcommand_t& event, bool closing);
   void handle_status_command(const dpp::slashcommand_t& event);
+  void handle_outbox_command(const dpp::slashcommand_t& event);
   void handle_import_command(const dpp::slashcommand_t& event);
   void handle_ranks_command(const dpp::slashcommand_t& event);
   void handle_help_command(const dpp::slashcommand_t& event);
@@ -181,6 +182,10 @@ private:
   void suppress_unarchive_sync(uint64_t thread_id, int seconds = 10);
   bool is_unarchive_sync_suppressed(uint64_t thread_id);
   void clear_unarchive_sync_suppression(uint64_t thread_id);
+
+  void resolve_outbox_job_metadata(const OutboxJob& job, uint64_t& guild_id,
+                                   std::string& repo_full_name) const;
+  void backfill_outbox_job_metadata();
 
   const AppConfig& config_;
   ISyncDatabase& db_;

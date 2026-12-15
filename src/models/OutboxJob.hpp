@@ -35,6 +35,8 @@ SYNCBOT_DEFINE_STRING_ENUM(OutboxAction, outbox_action, SYNCBOT_OUTBOX_ACTION_IT
 
 struct OutboxJob {
   int64_t id = 0;
+  uint64_t guild_id = 0;
+  std::string repo_full_name;
   std::string ordering_key;
   TargetPlatform platform = TargetPlatform::GitHub;
   OutboxAction action = OutboxAction::CreateComment;

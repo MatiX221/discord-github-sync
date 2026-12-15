@@ -167,7 +167,8 @@ When a Discord server has only **one** bound repository, `repo` options are auto
 | `/mark` | `status`, `[target]`, `[duplicate_of]`, `[repo]` | Creator (`triage_own`) or `triage_any` | Updates workflow label (`todo`, `in progress`, `in review`) or closes as `duplicate` with cross-linked Discord thread notice. |
 | `/close` | `[reason: completed \| not_planned \| duplicate]` | Creator (`triage_own`) or `triage_any` | Closes the linked GitHub Issue/PR and archives/locks the Discord thread. |
 | `/reopen` | — | Creator (`triage_own`) or `triage_any` | Reopens the linked GitHub Issue/PR and unarchives/unlocks the Discord thread. |
-| `/status` | — | `view_status` (Admin default) | Displays bound repositories, Forum routes, auth configuration health, pending/failed outbox counts, and recent job errors. |
+| `/status` | `[repo]` | `view_status` (Admin default) | Displays bound repositories, Forum routes, and this server's outbox queue health/halted errors (optionally scoped to a single bound `repo`). |
+| `/outbox` | `<list \| retry \| clear>`, `[job_id]`, `[all]`, `[repo]` | `view_status` (`list`) / `manage_bindings` (`retry`, `clear`) | Lists, re-queues (`retry`), or removes (`clear`) halted outbox jobs belonging to this Discord server. |
 | `/import` | `[repo]`, `[state: open \| closed \| all]`, `[limit]` | `import` (Admin default) | Backfills up to 100 existing Issues/PRs (and their missing comments) into the bound Forum channels. |
 | `/ranks` | `<list \| set-preset \| toggle \| clear>` | `Manage Server` | Configures role/rank presets (`maintainer`, `triage`, `creator`, `restricted`) or individual permission flags (`[repo]` scoped or server-wide), and inspects ON/OFF flags per role. |
 | `/help` | `[command]` | Everyone | Shows ephemeral command usage and setup notes. |

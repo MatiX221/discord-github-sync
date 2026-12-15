@@ -213,6 +213,11 @@ public:
     return static_cast<int64_t>(mysql_stmt_insert_id(stmt_));
   }
 
+  size_t step_affected_rows() {
+    execute();
+    return static_cast<size_t>(mysql_stmt_affected_rows(stmt_));
+  }
+
   std::vector<MySqlRow> fetch_all() {
     execute();
 
@@ -468,6 +473,8 @@ OutboxJob read_outbox_job(const MySqlRow& row) {
   job.next_run_at = row.col_int64(6);
   job.last_error = row.col_text(7);
   job.created_at = row.col_int64(8);
+  job.guild_id = row.col_uint64(9);
+  job.repo_full_name = row.col_text(10);
   return job;
 }
 
@@ -826,6 +833,8 @@ void MySqlSyncDatabase::initialize() {
       R"sql(
         CREATE TABLE IF NOT EXISTS outbox_jobs (
           id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+          guild_id BIGINT UNSIGNED NOT NULL DEFAULT 0,
+          repo_full_name VARCHAR(255) NOT NULL DEFAULT '',
           ordering_key VARCHAR(255) NOT NULL,
           platform VARCHAR(32) NOT NULL,
           action VARCHAR(64) NOT NULL,
@@ -835,7 +844,8 @@ void MySqlSyncDatabase::initialize() {
           last_error TEXT NOT NULL,
           created_at BIGINT NOT NULL,
           INDEX idx_outbox_ready (next_run_at, id),
-          INDEX idx_outbox_ordering (ordering_key, id)
+          INDEX idx_outbox_ordering (ordering_key, id),
+          INDEX idx_outbox_guild_repo (guild_id, repo_full_name)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
       )sql",
       R"sql(
@@ -876,6 +886,12 @@ void MySqlSyncDatabase::initialize() {
       "ALTER TABLE synced_messages ADD COLUMN author_username VARCHAR(255) NOT NULL DEFAULT ''");
   ensure_column_exists("synced_messages", "author_avatar_url",
                        "ALTER TABLE synced_messages ADD COLUMN author_avatar_url TEXT NOT NULL");
+  ensure_column_exists(
+      "outbox_jobs", "guild_id",
+      "ALTER TABLE outbox_jobs ADD COLUMN guild_id BIGINT UNSIGNED NOT NULL DEFAULT 0");
+  ensure_column_exists(
+      "outbox_jobs", "repo_full_name",
+      "ALTER TABLE outbox_jobs ADD COLUMN repo_full_name VARCHAR(255) NOT NULL DEFAULT ''");
 
   impl_->schema_initialized = true;
 }
@@ -1056,17 +1072,20 @@ int64_t MySqlSyncDatabase::insert(const OutboxJob& job) {
   ensure_connected();
   MySqlStmt st(impl_->conn, R"sql(
     INSERT INTO outbox_jobs
-      (ordering_key, platform, action, payload_json, attempts, next_run_at, last_error, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      (guild_id, repo_full_name, ordering_key, platform, action, payload_json, attempts,
+       next_run_at, last_error, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   )sql");
-  st.bind_text(1, job.ordering_key);
-  st.bind_text(2, target_platform_to_string(job.platform));
-  st.bind_text(3, outbox_action_to_string(job.action));
-  st.bind_text(4, job.payload_json);
-  st.bind_int(5, job.attempts);
-  st.bind_int64(6, job.next_run_at);
-  st.bind_text(7, job.last_error);
-  st.bind_int64(8, job.created_at);
+  st.bind_uint64(1, job.guild_id);
+  st.bind_text(2, job.repo_full_name);
+  st.bind_text(3, job.ordering_key);
+  st.bind_text(4, target_platform_to_string(job.platform));
+  st.bind_text(5, outbox_action_to_string(job.action));
+  st.bind_text(6, job.payload_json);
+  st.bind_int(7, job.attempts);
+  st.bind_int64(8, job.next_run_at);
+  st.bind_text(9, job.last_error);
+  st.bind_int64(10, job.created_at);
   return st.step_insert_id();
 }
 
@@ -1846,7 +1865,7 @@ std::optional<OutboxJob> MySqlSyncDatabase::claim_next_ready_job(int64_t now_epo
   ensure_connected();
   MySqlStmt st(impl_->conn, R"sql(
     SELECT j.id, j.ordering_key, j.platform, j.action, j.payload_json, j.attempts,
-           j.next_run_at, j.last_error, j.created_at
+           j.next_run_at, j.last_error, j.created_at, j.guild_id, j.repo_full_name
     FROM outbox_jobs j
     WHERE j.id = (
       SELECT MIN(j2.id) FROM outbox_jobs j2
@@ -1874,44 +1893,171 @@ void MySqlSyncDatabase::complete_job(int64_t job_id) {
   st.step_done();
 }
 
-size_t MySqlSyncDatabase::pending_job_count() {
-  std::lock_guard<std::mutex> lock(mtx_);
-  ensure_connected();
-  MySqlStmt st(impl_->conn, "SELECT COUNT(*) FROM outbox_jobs");
-  if (auto row = st.fetch_one(); row.has_value()) {
-    return static_cast<size_t>(row->col_int64(0));
-  }
-  return 0;
-}
-
-size_t MySqlSyncDatabase::failed_job_count(int max_attempts) {
-  std::lock_guard<std::mutex> lock(mtx_);
-  ensure_connected();
-  MySqlStmt st(impl_->conn, "SELECT COUNT(*) FROM outbox_jobs WHERE attempts >= ?");
-  st.bind_int(1, max_attempts);
-  if (auto row = st.fetch_one(); row.has_value()) {
-    return static_cast<size_t>(row->col_int64(0));
-  }
-  return 0;
-}
-
-std::vector<OutboxJob> MySqlSyncDatabase::find_failed_jobs(int max_attempts, size_t limit) {
+size_t MySqlSyncDatabase::pending_job_count(std::optional<uint64_t> guild_id,
+                                            const std::optional<std::string>& repo_full_name) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_connected();
   MySqlStmt st(impl_->conn, R"sql(
-    SELECT id, ordering_key, platform, action, payload_json, attempts, next_run_at, last_error, created_at
+    SELECT COUNT(*) FROM outbox_jobs
+    WHERE (? = 0 OR guild_id = ?)
+      AND (? = 0 OR LOWER(repo_full_name) = LOWER(?))
+  )sql");
+  st.bind_int(1, guild_id.has_value() ? 1 : 0);
+  st.bind_uint64(2, guild_id.value_or(0));
+  st.bind_int(3, repo_full_name.has_value() ? 1 : 0);
+  st.bind_text(4, repo_full_name.value_or(""));
+  if (auto row = st.fetch_one(); row.has_value()) {
+    return static_cast<size_t>(row->col_int64(0));
+  }
+  return 0;
+}
+
+size_t MySqlSyncDatabase::failed_job_count(int max_attempts, std::optional<uint64_t> guild_id,
+                                           const std::optional<std::string>& repo_full_name) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  ensure_connected();
+  MySqlStmt st(impl_->conn, R"sql(
+    SELECT COUNT(*) FROM outbox_jobs
+    WHERE attempts >= ?
+      AND (? = 0 OR guild_id = ?)
+      AND (? = 0 OR LOWER(repo_full_name) = LOWER(?))
+  )sql");
+  st.bind_int(1, max_attempts);
+  st.bind_int(2, guild_id.has_value() ? 1 : 0);
+  st.bind_uint64(3, guild_id.value_or(0));
+  st.bind_int(4, repo_full_name.has_value() ? 1 : 0);
+  st.bind_text(5, repo_full_name.value_or(""));
+  if (auto row = st.fetch_one(); row.has_value()) {
+    return static_cast<size_t>(row->col_int64(0));
+  }
+  return 0;
+}
+
+std::vector<OutboxJob> MySqlSyncDatabase::find_failed_jobs(
+    int max_attempts, size_t limit, std::optional<uint64_t> guild_id,
+    const std::optional<std::string>& repo_full_name) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  ensure_connected();
+  MySqlStmt st(impl_->conn, R"sql(
+    SELECT id, ordering_key, platform, action, payload_json, attempts, next_run_at, last_error,
+           created_at, guild_id, repo_full_name
     FROM outbox_jobs
     WHERE attempts >= ?
+      AND (? = 0 OR guild_id = ?)
+      AND (? = 0 OR LOWER(repo_full_name) = LOWER(?))
     ORDER BY id DESC
     LIMIT ?
   )sql");
   st.bind_int(1, max_attempts);
-  st.bind_int64(2, static_cast<int64_t>(limit));
+  st.bind_int(2, guild_id.has_value() ? 1 : 0);
+  st.bind_uint64(3, guild_id.value_or(0));
+  st.bind_int(4, repo_full_name.has_value() ? 1 : 0);
+  st.bind_text(5, repo_full_name.value_or(""));
+  st.bind_int64(6, static_cast<int64_t>(limit));
   std::vector<OutboxJob> out;
   for (const auto& row : st.fetch_all()) {
     out.push_back(read_outbox_job(row));
   }
   return out;
+}
+
+std::vector<OutboxJob> MySqlSyncDatabase::find_jobs_without_metadata(size_t limit) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  ensure_connected();
+  MySqlStmt st(impl_->conn, R"sql(
+    SELECT id, ordering_key, platform, action, payload_json, attempts, next_run_at, last_error,
+           created_at, guild_id, repo_full_name
+    FROM outbox_jobs
+    WHERE guild_id = 0 OR repo_full_name = ''
+    ORDER BY id ASC
+    LIMIT ?
+  )sql");
+  st.bind_int64(1, static_cast<int64_t>(limit));
+  std::vector<OutboxJob> out;
+  for (const auto& row : st.fetch_all()) {
+    out.push_back(read_outbox_job(row));
+  }
+  return out;
+}
+
+void MySqlSyncDatabase::update_job_metadata(int64_t job_id, uint64_t guild_id,
+                                            const std::string& repo_full_name) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  ensure_connected();
+  MySqlStmt st(impl_->conn, R"sql(
+    UPDATE outbox_jobs
+    SET guild_id = CASE WHEN ? != 0 THEN ? ELSE guild_id END,
+        repo_full_name = CASE WHEN ? != '' THEN ? ELSE repo_full_name END
+    WHERE id = ?
+  )sql");
+  st.bind_uint64(1, guild_id);
+  st.bind_uint64(2, guild_id);
+  st.bind_text(3, repo_full_name);
+  st.bind_text(4, repo_full_name);
+  st.bind_int64(5, job_id);
+  st.step_done();
+}
+
+bool MySqlSyncDatabase::retry_failed_job(int64_t job_id, uint64_t guild_id, int max_attempts) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  ensure_connected();
+  MySqlStmt st(impl_->conn, R"sql(
+    UPDATE outbox_jobs
+    SET attempts = 0, next_run_at = 0, last_error = ''
+    WHERE id = ? AND guild_id = ? AND attempts >= ?
+  )sql");
+  st.bind_int64(1, job_id);
+  st.bind_uint64(2, guild_id);
+  st.bind_int(3, max_attempts);
+  return st.step_affected_rows() > 0;
+}
+
+size_t MySqlSyncDatabase::retry_failed_jobs(uint64_t guild_id, int max_attempts,
+                                            const std::optional<std::string>& repo_full_name) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  ensure_connected();
+  MySqlStmt st(impl_->conn, R"sql(
+    UPDATE outbox_jobs
+    SET attempts = 0, next_run_at = 0, last_error = ''
+    WHERE guild_id = ?
+      AND attempts >= ?
+      AND (? = 0 OR LOWER(repo_full_name) = LOWER(?))
+  )sql");
+  st.bind_uint64(1, guild_id);
+  st.bind_int(2, max_attempts);
+  st.bind_int(3, repo_full_name.has_value() ? 1 : 0);
+  st.bind_text(4, repo_full_name.value_or(""));
+  return st.step_affected_rows();
+}
+
+bool MySqlSyncDatabase::delete_failed_job(int64_t job_id, uint64_t guild_id, int max_attempts) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  ensure_connected();
+  MySqlStmt st(impl_->conn, R"sql(
+    DELETE FROM outbox_jobs
+    WHERE id = ? AND guild_id = ? AND attempts >= ?
+  )sql");
+  st.bind_int64(1, job_id);
+  st.bind_uint64(2, guild_id);
+  st.bind_int(3, max_attempts);
+  return st.step_affected_rows() > 0;
+}
+
+size_t MySqlSyncDatabase::delete_failed_jobs(uint64_t guild_id, int max_attempts,
+                                             const std::optional<std::string>& repo_full_name) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  ensure_connected();
+  MySqlStmt st(impl_->conn, R"sql(
+    DELETE FROM outbox_jobs
+    WHERE guild_id = ?
+      AND attempts >= ?
+      AND (? = 0 OR LOWER(repo_full_name) = LOWER(?))
+  )sql");
+  st.bind_uint64(1, guild_id);
+  st.bind_int(2, max_attempts);
+  st.bind_int(3, repo_full_name.has_value() ? 1 : 0);
+  st.bind_text(4, repo_full_name.value_or(""));
+  return st.step_affected_rows();
 }
 
 void MySqlSyncDatabase::upsert_role_permission(const RolePermissionRule& rule) {

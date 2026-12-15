@@ -141,6 +141,23 @@ public:
 
   int col_int(int row, int col) const { return static_cast<int>(col_int64(row, col)); }
 
+  size_t affected_rows() const {
+    if (!res_) {
+      return 0;
+    }
+    const char* tuples = PQcmdTuples(res_);
+    if (tuples == nullptr || *tuples == '\0') {
+      return 0;
+    }
+    size_t count = 0;
+    const std::string_view sv(tuples);
+    const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), count);
+    if (ec != std::errc{} || ptr != sv.data() + sv.size()) {
+      return 0;
+    }
+    return count;
+  }
+
 private:
   PGresult* res_ = nullptr;
 };
@@ -249,6 +266,8 @@ OutboxJob read_outbox_job(const PgResultPtr& res, int row) {
   job.next_run_at = res.col_int64(row, 6);
   job.last_error = res.col_text(row, 7);
   job.created_at = res.col_int64(row, 8);
+  job.guild_id = res.col_uint64(row, 9);
+  job.repo_full_name = res.col_text(row, 10);
   return job;
 }
 
@@ -591,6 +610,8 @@ void PostgresSyncDatabase::initialize() {
       R"sql(
         CREATE TABLE IF NOT EXISTS outbox_jobs (
           id BIGSERIAL PRIMARY KEY,
+          guild_id NUMERIC(20,0) NOT NULL DEFAULT 0,
+          repo_full_name TEXT NOT NULL DEFAULT '',
           ordering_key TEXT NOT NULL,
           platform TEXT NOT NULL,
           action TEXT NOT NULL,
@@ -620,6 +641,11 @@ void PostgresSyncDatabase::initialize() {
   for (const char* ddl : kCreateTables) {
     exec_sql(ddl);
   }
+
+  exec_sql(
+      "ALTER TABLE outbox_jobs ADD COLUMN IF NOT EXISTS guild_id NUMERIC(20,0) NOT NULL DEFAULT 0;"
+      "ALTER TABLE outbox_jobs ADD COLUMN IF NOT EXISTS repo_full_name TEXT NOT NULL DEFAULT '';"
+      "CREATE INDEX IF NOT EXISTS idx_outbox_guild_repo ON outbox_jobs(guild_id, repo_full_name);");
 
   impl_->schema_initialized = true;
   Logger::info("[postgres] Schema verified");
@@ -792,6 +818,8 @@ int64_t PostgresSyncDatabase::insert(const OutboxJob& job) {
   ensure_connected();
 
   PgParams p;
+  p.add_uint64(job.guild_id);
+  p.add_text(job.repo_full_name);
   p.add_text(job.ordering_key);
   p.add_text(target_platform_to_string(job.platform));
   p.add_text(outbox_action_to_string(job.action));
@@ -803,8 +831,9 @@ int64_t PostgresSyncDatabase::insert(const OutboxJob& job) {
 
   const PgResultPtr res = p.exec(impl_->conn, R"sql(
     INSERT INTO outbox_jobs
-      (ordering_key, platform, action, payload_json, attempts, next_run_at, last_error, created_at)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+      (guild_id, repo_full_name, ordering_key, platform, action, payload_json, attempts,
+       next_run_at, last_error, created_at)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
     RETURNING id
   )sql");
   if (res.rows() == 0) {
@@ -1658,7 +1687,7 @@ std::optional<OutboxJob> PostgresSyncDatabase::claim_next_ready_job(int64_t now_
   p.add_int64(now_epoch_sec);
   const PgResultPtr res = p.exec(impl_->conn, R"sql(
     SELECT j.id, j.ordering_key, j.platform, j.action, j.payload_json, j.attempts,
-           j.next_run_at, j.last_error, j.created_at
+           j.next_run_at, j.last_error, j.created_at, j.guild_id, j.repo_full_name
     FROM outbox_jobs j
     WHERE j.id = (
       SELECT MIN(j2.id) FROM outbox_jobs j2
@@ -1684,45 +1713,72 @@ void PostgresSyncDatabase::complete_job(int64_t job_id) {
   p.exec(impl_->conn, "DELETE FROM outbox_jobs WHERE id = $1");
 }
 
-size_t PostgresSyncDatabase::pending_job_count() {
+size_t PostgresSyncDatabase::pending_job_count(std::optional<uint64_t> guild_id,
+                                               const std::optional<std::string>& repo_full_name) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_connected();
 
   PgParams p;
-  const PgResultPtr res = p.exec(impl_->conn, "SELECT COUNT(*) FROM outbox_jobs");
+  p.add_int(guild_id.has_value() ? 1 : 0);
+  p.add_uint64(guild_id.value_or(0));
+  p.add_int(repo_full_name.has_value() ? 1 : 0);
+  p.add_text(repo_full_name.value_or(""));
+  const PgResultPtr res = p.exec(impl_->conn, R"sql(
+    SELECT COUNT(*) FROM outbox_jobs
+    WHERE ($1::integer = 0 OR guild_id = $2::numeric)
+      AND ($3::integer = 0 OR LOWER(repo_full_name) = LOWER($4::text))
+  )sql");
   if (res.rows() > 0) {
     return static_cast<size_t>(res.col_int64(0, 0));
   }
   return 0;
 }
 
-size_t PostgresSyncDatabase::failed_job_count(int max_attempts) {
+size_t PostgresSyncDatabase::failed_job_count(int max_attempts, std::optional<uint64_t> guild_id,
+                                              const std::optional<std::string>& repo_full_name) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_connected();
 
   PgParams p;
   p.add_int(max_attempts);
-  const PgResultPtr res =
-      p.exec(impl_->conn, "SELECT COUNT(*) FROM outbox_jobs WHERE attempts >= $1");
+  p.add_int(guild_id.has_value() ? 1 : 0);
+  p.add_uint64(guild_id.value_or(0));
+  p.add_int(repo_full_name.has_value() ? 1 : 0);
+  p.add_text(repo_full_name.value_or(""));
+  const PgResultPtr res = p.exec(impl_->conn, R"sql(
+    SELECT COUNT(*) FROM outbox_jobs
+    WHERE attempts >= $1
+      AND ($2::integer = 0 OR guild_id = $3::numeric)
+      AND ($4::integer = 0 OR LOWER(repo_full_name) = LOWER($5::text))
+  )sql");
   if (res.rows() > 0) {
     return static_cast<size_t>(res.col_int64(0, 0));
   }
   return 0;
 }
 
-std::vector<OutboxJob> PostgresSyncDatabase::find_failed_jobs(int max_attempts, size_t limit) {
+std::vector<OutboxJob> PostgresSyncDatabase::find_failed_jobs(
+    int max_attempts, size_t limit, std::optional<uint64_t> guild_id,
+    const std::optional<std::string>& repo_full_name) {
   std::lock_guard<std::mutex> lock(mtx_);
   ensure_connected();
 
   PgParams p;
   p.add_int(max_attempts);
+  p.add_int(guild_id.has_value() ? 1 : 0);
+  p.add_uint64(guild_id.value_or(0));
+  p.add_int(repo_full_name.has_value() ? 1 : 0);
+  p.add_text(repo_full_name.value_or(""));
   p.add_int64(static_cast<int64_t>(limit));
   const PgResultPtr res = p.exec(impl_->conn, R"sql(
-    SELECT id, ordering_key, platform, action, payload_json, attempts, next_run_at, last_error, created_at
+    SELECT id, ordering_key, platform, action, payload_json, attempts, next_run_at, last_error,
+           created_at, guild_id, repo_full_name
     FROM outbox_jobs
     WHERE attempts >= $1
+      AND ($2::integer = 0 OR guild_id = $3::numeric)
+      AND ($4::integer = 0 OR LOWER(repo_full_name) = LOWER($5::text))
     ORDER BY id DESC
-    LIMIT $2
+    LIMIT $6
   )sql");
   std::vector<OutboxJob> out;
   out.reserve(static_cast<std::size_t>(res.rows()));
@@ -1730,6 +1786,115 @@ std::vector<OutboxJob> PostgresSyncDatabase::find_failed_jobs(int max_attempts, 
     out.push_back(read_outbox_job(res, i));
   }
   return out;
+}
+
+std::vector<OutboxJob> PostgresSyncDatabase::find_jobs_without_metadata(size_t limit) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  ensure_connected();
+
+  PgParams p;
+  p.add_int64(static_cast<int64_t>(limit));
+  const PgResultPtr res = p.exec(impl_->conn, R"sql(
+    SELECT id, ordering_key, platform, action, payload_json, attempts, next_run_at, last_error,
+           created_at, guild_id, repo_full_name
+    FROM outbox_jobs
+    WHERE guild_id = 0 OR repo_full_name = ''
+    ORDER BY id ASC
+    LIMIT $1
+  )sql");
+  std::vector<OutboxJob> out;
+  out.reserve(static_cast<std::size_t>(res.rows()));
+  for (int i = 0; i < res.rows(); ++i) {
+    out.push_back(read_outbox_job(res, i));
+  }
+  return out;
+}
+
+void PostgresSyncDatabase::update_job_metadata(int64_t job_id, uint64_t guild_id,
+                                               const std::string& repo_full_name) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  ensure_connected();
+
+  PgParams p;
+  p.add_uint64(guild_id);
+  p.add_text(repo_full_name);
+  p.add_int64(job_id);
+  p.exec(impl_->conn, R"sql(
+    UPDATE outbox_jobs
+    SET guild_id = CASE WHEN $1::numeric != 0 THEN $1::numeric ELSE guild_id END,
+        repo_full_name = CASE WHEN $2::text != '' THEN $2::text ELSE repo_full_name END
+    WHERE id = $3
+  )sql");
+}
+
+bool PostgresSyncDatabase::retry_failed_job(int64_t job_id, uint64_t guild_id, int max_attempts) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  ensure_connected();
+
+  PgParams p;
+  p.add_int64(job_id);
+  p.add_uint64(guild_id);
+  p.add_int(max_attempts);
+  const PgResultPtr res = p.exec(impl_->conn, R"sql(
+    UPDATE outbox_jobs
+    SET attempts = 0, next_run_at = 0, last_error = ''
+    WHERE id = $1 AND guild_id = $2::numeric AND attempts >= $3
+  )sql");
+  return res.affected_rows() > 0;
+}
+
+size_t PostgresSyncDatabase::retry_failed_jobs(uint64_t guild_id, int max_attempts,
+                                               const std::optional<std::string>& repo_full_name) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  ensure_connected();
+
+  PgParams p;
+  p.add_uint64(guild_id);
+  p.add_int(max_attempts);
+  p.add_int(repo_full_name.has_value() ? 1 : 0);
+  p.add_text(repo_full_name.value_or(""));
+  const PgResultPtr res = p.exec(impl_->conn, R"sql(
+    UPDATE outbox_jobs
+    SET attempts = 0, next_run_at = 0, last_error = ''
+    WHERE guild_id = $1::numeric
+      AND attempts >= $2
+      AND ($3::integer = 0 OR LOWER(repo_full_name) = LOWER($4::text))
+  )sql");
+  return res.affected_rows();
+}
+
+bool PostgresSyncDatabase::delete_failed_job(int64_t job_id, uint64_t guild_id, int max_attempts) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  ensure_connected();
+
+  PgParams p;
+  p.add_int64(job_id);
+  p.add_uint64(guild_id);
+  p.add_int(max_attempts);
+  const PgResultPtr res = p.exec(impl_->conn, R"sql(
+    DELETE FROM outbox_jobs
+    WHERE id = $1 AND guild_id = $2::numeric AND attempts >= $3
+  )sql");
+  return res.affected_rows() > 0;
+}
+
+size_t PostgresSyncDatabase::delete_failed_jobs(uint64_t guild_id, int max_attempts,
+                                                const std::optional<std::string>& repo_full_name) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  ensure_connected();
+
+  PgParams p;
+  p.add_uint64(guild_id);
+  p.add_int(max_attempts);
+  p.add_int(repo_full_name.has_value() ? 1 : 0);
+  p.add_text(repo_full_name.value_or(""));
+  const PgResultPtr res = p.exec(impl_->conn, R"sql(
+    DELETE FROM outbox_jobs
+    WHERE guild_id = $1::numeric
+      AND attempts >= $2
+      AND ($3::integer = 0 OR LOWER(repo_full_name) = LOWER($4::text))
+  )sql");
+  return res.affected_rows();
 }
 
 void PostgresSyncDatabase::upsert_role_permission(const RolePermissionRule& rule) {

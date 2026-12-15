@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -188,6 +189,16 @@ std::optional<bool> get_sub_opt_bool(const std::vector<dpp::command_data_option>
   if (const auto* o = find_sub_opt(opts, name)) {
     if (const auto* b = std::get_if<bool>(&o->value)) {
       return *b;
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<int64_t> get_sub_opt_int64(const std::vector<dpp::command_data_option>& opts,
+                                         std::string_view name) {
+  if (const auto* o = find_sub_opt(opts, name)) {
+    if (const auto* n = std::get_if<int64_t>(&o->value)) {
+      return *n;
     }
   }
   return std::nullopt;
@@ -454,6 +465,10 @@ SyncCoordinator::SyncCoordinator(const AppConfig& config, ISyncDatabase& db,
       discord_adapter_(discord_adapter),
       tag_mapper_(tag_mapper),
       outbox_worker_(outbox_worker) {
+  outbox_worker_.set_metadata_resolver(
+      [this](const OutboxJob& job, uint64_t& guild_id, std::string& repo_full_name) {
+        resolve_outbox_job_metadata(job, guild_id, repo_full_name);
+      });
 }
 
 SyncCoordinator::~SyncCoordinator() {
@@ -489,6 +504,8 @@ void SyncCoordinator::trigger_recovery() {
 }
 
 void SyncCoordinator::wire_discord_events() {
+  backfill_outbox_job_metadata();
+
   auto run_guarded = [](const char* name, auto&& fn) {
     try {
       fn();
@@ -645,6 +662,54 @@ void SyncCoordinator::on_ready(const dpp::ready_t& /*event*/) {
 
   dpp::slashcommand status_cmd("status", "Show bound repositories, routes, and sync queue health",
                                app_id);
+  status_cmd.add_option(
+      dpp::command_option(dpp::co_string, "repo",
+                          "Optional repository in owner/repo format bound in this server", false)
+          .set_auto_complete(true));
+
+  dpp::slashcommand outbox_cmd("outbox", "Inspect, retry, or clear halted outbox jobs", app_id);
+  {
+    dpp::command_option list_sub(dpp::co_sub_command, "list",
+                                 "List halted outbox jobs for this server");
+    list_sub.add_option(dpp::command_option(dpp::co_string, "repo",
+                                            "Optional repository filter (owner/repo)", false)
+                            .set_auto_complete(true));
+    outbox_cmd.add_option(list_sub);
+  }
+  {
+    dpp::command_option retry_sub(dpp::co_sub_command, "retry",
+                                  "Re-queue halted outbox job(s) for immediate retry");
+    retry_sub
+        .add_option(dpp::command_option(dpp::co_integer, "job_id",
+                                        "Halted job ID from /status or /outbox list", false)
+                        .set_min_value(int64_t{1})
+                        .set_auto_complete(true))
+        .add_option(dpp::command_option(dpp::co_boolean, "all",
+                                        "Retry all halted jobs in this server (or matching repo)",
+                                        false))
+        .add_option(dpp::command_option(dpp::co_string, "repo",
+                                        "Optional repository filter (owner/repo) when retrying all",
+                                        false)
+                        .set_auto_complete(true));
+    outbox_cmd.add_option(retry_sub);
+  }
+  {
+    dpp::command_option clear_sub(dpp::co_sub_command, "clear",
+                                  "Remove halted outbox job(s) and unblock queued updates");
+    clear_sub
+        .add_option(dpp::command_option(dpp::co_integer, "job_id",
+                                        "Halted job ID from /status or /outbox list", false)
+                        .set_min_value(int64_t{1})
+                        .set_auto_complete(true))
+        .add_option(dpp::command_option(dpp::co_boolean, "all",
+                                        "Remove all halted jobs in this server (or matching repo)",
+                                        false))
+        .add_option(dpp::command_option(dpp::co_string, "repo",
+                                        "Optional repository filter (owner/repo) when clearing all",
+                                        false)
+                        .set_auto_complete(true));
+    outbox_cmd.add_option(clear_sub);
+  }
 
   dpp::slashcommand import_cmd("import", "Import existing GitHub Issues/PRs into bound Forum(s)",
                                app_id);
@@ -751,12 +816,13 @@ void SyncCoordinator::on_ready(const dpp::ready_t& /*event*/) {
           .add_choice(dpp::command_option_choice("close", std::string("close")))
           .add_choice(dpp::command_option_choice("reopen", std::string("reopen")))
           .add_choice(dpp::command_option_choice("status", std::string("status")))
+          .add_choice(dpp::command_option_choice("outbox", std::string("outbox")))
           .add_choice(dpp::command_option_choice("import", std::string("import")))
           .add_choice(dpp::command_option_choice("ranks", std::string("ranks"))));
 
   discord_adapter_.register_global_commands({bind_cmd, unbind_cmd, link_cmd, create_cmd, mark_cmd,
-                                             close_cmd, reopen_cmd, status_cmd, import_cmd,
-                                             ranks_cmd, help_cmd});
+                                             close_cmd, reopen_cmd, status_cmd, outbox_cmd,
+                                             import_cmd, ranks_cmd, help_cmd});
 }
 
 void SyncCoordinator::on_slash_command(const dpp::slashcommand_t& event) {
@@ -780,6 +846,8 @@ void SyncCoordinator::on_slash_command(const dpp::slashcommand_t& event) {
     handle_close_or_reopen_command(event, false);
   } else if (cmd == "status") {
     handle_status_command(event);
+  } else if (cmd == "outbox") {
+    handle_outbox_command(event);
   } else if (cmd == "import") {
     handle_import_command(event);
   } else if (cmd == "ranks") {
@@ -799,6 +867,8 @@ void SyncCoordinator::on_autocomplete(const dpp::autocomplete_t& event) {
         focused_name = opt.name;
         if (const auto* s = std::get_if<std::string>(&opt.value)) {
           query = to_lower_ascii(*s);
+        } else if (const auto* n = std::get_if<int64_t>(&opt.value)) {
+          query = std::to_string(*n);
         }
         return true;
       }
@@ -815,6 +885,25 @@ void SyncCoordinator::on_autocomplete(const dpp::autocomplete_t& event) {
     for (const auto& b : db_.find_bindings_by_guild(guild_id)) {
       if (query.empty() || to_lower_ascii(b.repo_full_name).find(query) != std::string::npos) {
         choices.emplace_back(b.repo_full_name, b.repo_full_name);
+        if (choices.size() >= 25) break;
+      }
+    }
+  } else if (focused_name == "job_id") {
+    for (const auto& j : db_.find_failed_jobs(config_.outbox_max_retries, 25, guild_id)) {
+      std::string label = "#" + std::to_string(j.id);
+      if (!j.repo_full_name.empty()) {
+        label += " [" + j.repo_full_name + "]";
+      }
+      label += " " + outbox_action_to_string(j.action);
+      if (!j.last_error.empty()) {
+        label += ": " + j.last_error;
+      }
+      if (label.size() > 100) {
+        label = utf8_truncate_with_ellipsis(std::move(label), 100);
+      }
+      if (query.empty() || std::to_string(j.id).find(query) != std::string::npos ||
+          to_lower_ascii(label).find(query) != std::string::npos) {
+        choices.emplace_back(label, j.id);
         if (choices.size() >= 25) break;
       }
     }
@@ -842,15 +931,19 @@ std::optional<std::string> SyncCoordinator::resolve_guild_repo(
     std::string* error_out) {
   const uint64_t guild_id = static_cast<uint64_t>(event.command.guild_id);
   if (repo_opt.has_value()) {
-    if (!is_valid_repo_slug(*repo_opt)) {
+    const std::string trimmed = trim_ascii(*repo_opt);
+    if (!is_valid_repo_slug(trimmed)) {
       if (error_out) *error_out = "Please provide a valid `owner/repo` repository.";
       return std::nullopt;
     }
-    if (!db_.find_binding(guild_id, *repo_opt).has_value()) {
-      if (error_out) *error_out = "Repository `" + *repo_opt + "` is not bound in this server.";
-      return std::nullopt;
+    const std::string lower_target = to_lower_ascii(trimmed);
+    for (const auto& b : db_.find_bindings_by_guild(guild_id)) {
+      if (to_lower_ascii(b.repo_full_name) == lower_target) {
+        return b.repo_full_name;
+      }
     }
-    return *repo_opt;
+    if (error_out) *error_out = "Repository `" + trimmed + "` is not bound in this server.";
+    return std::nullopt;
   }
 
   const auto bindings = db_.find_bindings_by_guild(guild_id);
@@ -1488,6 +1581,8 @@ void SyncCoordinator::handle_unbind_command(const dpp::slashcommand_t& event) {
     if (cleanup == "archive") {
       if (th.state == IssueState::Open) {
         json notice = {
+            {"guild_id", th.guild_id},
+            {"repo", resolved_repo},
             {"thread_id", th.thread_id},
             {"forum_channel_id", th.forum_channel_id},
             {"content", "Sync for `" + resolved_repo + "` was unbound by **" + actor +
@@ -1497,16 +1592,18 @@ void SyncCoordinator::handle_unbind_command(const dpp::slashcommand_t& event) {
                                OutboxAction::PostDiscordMessage, notice.dump());
       }
       json dc_archive = {
-          {"thread_id", th.thread_id},
-          {"guild_id", th.guild_id},
-          {"archived", true},
-          {"locked", true},
+          {"thread_id", th.thread_id}, {"guild_id", th.guild_id}, {"repo", resolved_repo},
+          {"archived", true},          {"locked", true},
       };
       outbox_worker_.enqueue(discord_to_discord_key(th.thread_id), TargetPlatform::Discord,
                              OutboxAction::UpdateDiscordThread, dc_archive.dump());
     } else if (cleanup == "delete") {
       db_.delete_thread(th.thread_id);
-      json dc_del = {{"thread_id", th.thread_id}};
+      json dc_del = {
+          {"thread_id", th.thread_id},
+          {"guild_id", th.guild_id},
+          {"repo", resolved_repo},
+      };
       outbox_worker_.enqueue(discord_to_discord_key(th.thread_id), TargetPlatform::Discord,
                              OutboxAction::DeleteDiscordThread, dc_del.dump());
     }
@@ -2002,41 +2099,82 @@ void SyncCoordinator::handle_close_or_reopen_command(const dpp::slashcommand_t& 
 }
 
 void SyncCoordinator::handle_status_command(const dpp::slashcommand_t& event) {
-  if (!member_has_bot_perm(event, BotPerm::ViewStatus)) {
+  const uint64_t guild_id = static_cast<uint64_t>(event.command.guild_id);
+  if (guild_id == 0) {
+    event.reply(dpp::message("`/status` can only be used inside a Discord server.")
+                    .set_flags(dpp::m_ephemeral));
+    return;
+  }
+
+  const auto raw_repo_opt = get_opt_string(event, "repo");
+  std::optional<std::string> scoped_repo;
+  if (raw_repo_opt.has_value()) {
+    std::string err;
+    scoped_repo = resolve_guild_repo(event, raw_repo_opt, &err);
+    if (!scoped_repo.has_value()) {
+      if (!member_has_bot_perm(event, BotPerm::ViewStatus)) {
+        event.reply(dpp::message("You don't have the `view_status` permission in this server.")
+                        .set_flags(dpp::m_ephemeral));
+        return;
+      }
+      event.reply(dpp::message(err).set_flags(dpp::m_ephemeral));
+      return;
+    }
+    if (!member_has_bot_perm(event, BotPerm::ViewStatus, *scoped_repo)) {
+      event.reply(
+          dpp::message("You don't have the `view_status` permission for `" + *scoped_repo + "`.")
+              .set_flags(dpp::m_ephemeral));
+      return;
+    }
+  } else if (!member_has_bot_perm(event, BotPerm::ViewStatus)) {
     event.reply(dpp::message("You don't have the `view_status` permission in this server.")
                     .set_flags(dpp::m_ephemeral));
     return;
   }
 
-  const uint64_t guild_id = static_cast<uint64_t>(event.command.guild_id);
-  const auto bindings = db_.find_bindings_by_guild(guild_id);
+  const auto all_bindings = db_.find_bindings_by_guild(guild_id);
+  std::vector<RepoBinding> bindings;
+  for (const auto& b : all_bindings) {
+    if (!scoped_repo.has_value() ||
+        to_lower_ascii(b.repo_full_name) == to_lower_ascii(*scoped_repo)) {
+      bindings.push_back(b);
+    }
+  }
   const auto routes = db_.find_routes_by_guild(guild_id);
-  const std::size_t pending_jobs = db_.pending_job_count();
-  const std::size_t failed_jobs = db_.failed_job_count(config_.outbox_max_retries);
+  const std::size_t total_jobs = db_.pending_job_count(guild_id, scoped_repo);
+  const std::size_t failed_jobs =
+      db_.failed_job_count(config_.outbox_max_retries, guild_id, scoped_repo);
+  const std::size_t active_pending = (total_jobs > failed_jobs) ? (total_jobs - failed_jobs) : 0;
 
   std::ostringstream oss;
-  oss << "**GitHub Sync Status**\n";
-  oss << "• Outbox queue: `" << pending_jobs << "` pending, `" << failed_jobs << "` halted\n";
+  if (scoped_repo.has_value()) {
+    oss << "**GitHub Sync Status (`" << *scoped_repo << "`)**\n";
+  } else {
+    oss << "**GitHub Sync Status**\n";
+  }
+  oss << "• Outbox queue: `" << active_pending << "` pending, `" << failed_jobs << "` halted\n";
 
   if (failed_jobs > 0) {
-    const auto failed = db_.find_failed_jobs(config_.outbox_max_retries, 3);
+    const auto failed = db_.find_failed_jobs(config_.outbox_max_retries, 5, guild_id, scoped_repo);
     if (!failed.empty()) {
       oss << "\n**Recent Halted Errors:**\n";
       for (const auto& j : failed) {
-        std::string err = j.last_error;
-        if (err.size() > 180) {
-          err.resize(177);
-          err += "...";
+        std::string err = utf8_truncate_with_ellipsis(j.last_error, 140);
+        oss << "• `#" << j.id << "`";
+        if (!scoped_repo.has_value() && !j.repo_full_name.empty()) {
+          oss << " (`" << j.repo_full_name << "`)";
         }
-        oss << "• `#" << j.id << " " << outbox_action_to_string(j.action) << "`: " << err << "\n";
+        oss << " `" << outbox_action_to_string(j.action) << "`: " << err << "\n";
       }
+      oss << "*(Use `/outbox list`, `/outbox retry`, or `/outbox clear` to inspect or resolve "
+             "halted jobs.)*\n";
     }
   }
 
   if (bindings.empty()) {
     oss << "• No repositories bound in this server yet. Use `/bind` to link one.";
   } else {
-    oss << "\n**Bound Repositories:**\n";
+    oss << "\n**Bound " << (scoped_repo.has_value() ? "Repository" : "Repositories") << ":**\n";
     for (const auto& b : bindings) {
       oss << "• `" << b.repo_full_name << "` (`" << auth_mode_to_string(b.auth_mode) << "`";
       if (b.installation_id.has_value()) {
@@ -2053,6 +2191,196 @@ void SyncCoordinator::handle_status_command(const dpp::slashcommand_t& event) {
   }
 
   event.reply(dpp::message(oss.str()).set_flags(dpp::m_ephemeral));
+}
+
+void SyncCoordinator::handle_outbox_command(const dpp::slashcommand_t& event) {
+  const uint64_t guild_id = static_cast<uint64_t>(event.command.guild_id);
+  if (guild_id == 0) {
+    event.reply(dpp::message("`/outbox` can only be used inside a Discord server.")
+                    .set_flags(dpp::m_ephemeral));
+    return;
+  }
+
+  const auto& ci = event.command.get_command_interaction();
+  if (ci.options.empty() || ci.options[0].type != dpp::co_sub_command) {
+    event.reply(dpp::message("Choose a `/outbox` subcommand: `list`, `retry`, or `clear`.")
+                    .set_flags(dpp::m_ephemeral));
+    return;
+  }
+  const std::string& sub = ci.options[0].name;
+  const auto& sub_opts = ci.options[0].options;
+
+  std::optional<std::string> scoped_repo;
+  if (const auto raw_repo = get_sub_opt_string(sub_opts, "repo")) {
+    std::string err;
+    scoped_repo = resolve_guild_repo(event, raw_repo, &err);
+    if (!scoped_repo.has_value()) {
+      const BotPerm needed = (sub == "list") ? BotPerm::ViewStatus : BotPerm::ManageBindings;
+      if (!member_has_bot_perm(event, needed)) {
+        event.reply(dpp::message("You don't have permission to run `/outbox " + sub + "` here.")
+                        .set_flags(dpp::m_ephemeral));
+        return;
+      }
+      event.reply(dpp::message(err).set_flags(dpp::m_ephemeral));
+      return;
+    }
+  }
+
+  const std::string perm_repo = scoped_repo.value_or(std::string{});
+  if (sub == "list") {
+    if (!member_has_bot_perm(event, BotPerm::ViewStatus, perm_repo)) {
+      event.reply(dpp::message("You don't have the `view_status` permission here.")
+                      .set_flags(dpp::m_ephemeral));
+      return;
+    }
+
+    const std::size_t total_halted =
+        db_.failed_job_count(config_.outbox_max_retries, guild_id, scoped_repo);
+    if (total_halted == 0) {
+      event.reply(dpp::message(scoped_repo.has_value()
+                                   ? "No halted outbox jobs for `" + *scoped_repo + "`."
+                                   : "No halted outbox jobs in this server.")
+                      .set_flags(dpp::m_ephemeral));
+      return;
+    }
+
+    const auto failed = db_.find_failed_jobs(config_.outbox_max_retries, 15, guild_id, scoped_repo);
+    std::ostringstream oss;
+    oss << "**Halted Outbox Jobs";
+    if (scoped_repo.has_value()) {
+      oss << " (`" << *scoped_repo << "`)";
+    }
+    oss << "** (`" << total_halted << "` total)\n";
+
+    std::size_t shown = 0;
+    for (const auto& j : failed) {
+      std::ostringstream line;
+      line << "• `#" << j.id << "`";
+      if (!scoped_repo.has_value() && !j.repo_full_name.empty()) {
+        line << " (`" << j.repo_full_name << "`)";
+      }
+      line << " `" << outbox_action_to_string(j.action) << "` (" << j.attempts
+           << " attempts): " << utf8_truncate_with_ellipsis(j.last_error, 140) << "\n";
+      if (oss.str().size() + line.str().size() > 1800) {
+        break;
+      }
+      oss << line.str();
+      ++shown;
+    }
+    if (total_halted > shown) {
+      oss << "*...and " << (total_halted - shown) << " more halted job(s).*\n";
+    }
+    oss << "Use `/outbox retry job_id:<id>` or `/outbox clear job_id:<id>` (or `all:true`).";
+    event.reply(dpp::message(oss.str()).set_flags(dpp::m_ephemeral));
+    return;
+  }
+
+  if (sub != "retry" && sub != "clear") {
+    event.reply(
+        dpp::message("Unknown `/outbox` subcommand `" + sub + "`.").set_flags(dpp::m_ephemeral));
+    return;
+  }
+
+  const auto job_id_opt = get_sub_opt_int64(sub_opts, "job_id");
+  const bool all_flag = get_sub_opt_bool(sub_opts, "all").value_or(false);
+  if (job_id_opt.has_value() && all_flag) {
+    event.reply(dpp::message("Specify either `job_id` or `all:true`, not both.")
+                    .set_flags(dpp::m_ephemeral));
+    return;
+  }
+  if (!job_id_opt.has_value() && !all_flag) {
+    event.reply(dpp::message("Specify a `job_id` from `/outbox list` or set `all:true`.")
+                    .set_flags(dpp::m_ephemeral));
+    return;
+  }
+
+  if (job_id_opt.has_value()) {
+    std::optional<OutboxJob> target_job;
+    for (const auto& j :
+         db_.find_failed_jobs(config_.outbox_max_retries, 200, guild_id, scoped_repo)) {
+      if (j.id == *job_id_opt) {
+        target_job = j;
+        break;
+      }
+    }
+    const std::string check_repo = (target_job.has_value() && !target_job->repo_full_name.empty())
+                                       ? target_job->repo_full_name
+                                       : perm_repo;
+    if (!member_has_bot_perm(event, BotPerm::ManageBindings, check_repo)) {
+      event.reply(dpp::message("You don't have the `manage_bindings` permission here.")
+                      .set_flags(dpp::m_ephemeral));
+      return;
+    }
+    if (!target_job.has_value()) {
+      event.reply(dpp::message("No halted outbox job `#" + std::to_string(*job_id_opt) +
+                               "` found in this server.")
+                      .set_flags(dpp::m_ephemeral));
+      return;
+    }
+
+    if (sub == "retry") {
+      if (db_.retry_failed_job(*job_id_opt, guild_id, config_.outbox_max_retries)) {
+        outbox_worker_.notify();
+        Logger::info("[outbox] Admin re-queued halted job #" + std::to_string(*job_id_opt) +
+                     " (guild=" + std::to_string(guild_id) + ")");
+        event.reply(dpp::message("Re-queued halted job `#" + std::to_string(*job_id_opt) +
+                                 "` for immediate retry.")
+                        .set_flags(dpp::m_ephemeral));
+      } else {
+        event.reply(dpp::message("Job `#" + std::to_string(*job_id_opt) +
+                                 "` is no longer halted in this server.")
+                        .set_flags(dpp::m_ephemeral));
+      }
+    } else {
+      if (db_.delete_failed_job(*job_id_opt, guild_id, config_.outbox_max_retries)) {
+        outbox_worker_.notify();
+        Logger::info("[outbox] Admin cleared halted job #" + std::to_string(*job_id_opt) +
+                     " (guild=" + std::to_string(guild_id) + ")");
+        event.reply(dpp::message("Cleared halted job `#" + std::to_string(*job_id_opt) +
+                                 "` from the outbox queue.")
+                        .set_flags(dpp::m_ephemeral));
+      } else {
+        event.reply(dpp::message("Job `#" + std::to_string(*job_id_opt) +
+                                 "` is no longer halted in this server.")
+                        .set_flags(dpp::m_ephemeral));
+      }
+    }
+    return;
+  }
+
+  if (!member_has_bot_perm(event, BotPerm::ManageBindings, perm_repo)) {
+    event.reply(dpp::message("You don't have the `manage_bindings` permission here.")
+                    .set_flags(dpp::m_ephemeral));
+    return;
+  }
+
+  if (sub == "retry") {
+    const std::size_t count =
+        db_.retry_failed_jobs(guild_id, config_.outbox_max_retries, scoped_repo);
+    if (count > 0) {
+      outbox_worker_.notify();
+      Logger::info("[outbox] Admin re-queued " + std::to_string(count) +
+                   " halted job(s) (guild=" + std::to_string(guild_id) +
+                   (scoped_repo.has_value() ? ", repo=" + *scoped_repo : "") + ")");
+    }
+    event.reply(dpp::message(count > 0 ? "Re-queued `" + std::to_string(count) +
+                                             "` halted job(s) for immediate retry."
+                                       : "No matching halted outbox jobs found to retry.")
+                    .set_flags(dpp::m_ephemeral));
+  } else {
+    const std::size_t count =
+        db_.delete_failed_jobs(guild_id, config_.outbox_max_retries, scoped_repo);
+    if (count > 0) {
+      outbox_worker_.notify();
+      Logger::info("[outbox] Admin cleared " + std::to_string(count) +
+                   " halted job(s) (guild=" + std::to_string(guild_id) +
+                   (scoped_repo.has_value() ? ", repo=" + *scoped_repo : "") + ")");
+    }
+    event.reply(dpp::message(count > 0 ? "Cleared `" + std::to_string(count) +
+                                             "` halted job(s) from the outbox queue."
+                                       : "No matching halted outbox jobs found to clear.")
+                    .set_flags(dpp::m_ephemeral));
+  }
 }
 
 void SyncCoordinator::handle_import_command(const dpp::slashcommand_t& event) {
@@ -2600,7 +2928,9 @@ void SyncCoordinator::handle_help_command(const dpp::slashcommand_t& event) {
         "• `/unbind [repo] [channel] [target] [cleanup]` — Remove Issue, PR, or all routes (`keep` "
         "pauses sync, `archive` archives/locks threads, `delete` deletes Discord threads).\n"
         "• `/import [repo] [state] [limit]` — Backfill existing Issues/PRs.\n"
-        "• `/status` — View bound repos, routes, and outbox queue health.\n"
+        "• `/status [repo]` — View bound repos, routes, and this server's outbox queue health.\n"
+        "• `/outbox <list|retry|clear>` — Inspect, retry, or clear halted outbox jobs for this "
+        "server.\n"
         "• `/ranks <list|set-preset|toggle|clear>` — Assign rank presets or per-flag permissions "
         "to Discord roles, server-wide or per-repo *(Manage Server required)*.\n\n"
         "**Issue & Thread Commands**\n"
@@ -2665,8 +2995,17 @@ void SyncCoordinator::handle_help_command(const dpp::slashcommand_t& event) {
         "(requires creator with `triage_own`, `triage_any`, or Server Admin).";
   } else if (*cmd_filter == "status") {
     msg =
-        "**/status**\nDisplays all bound repositories, active Forum routes, and outbox queue "
-        "depth. Requires `view_status`.";
+        "**/status** `[repo:<owner/repo>]`\nDisplays bound repositories, active Forum routes, and "
+        "outbox queue health for this server (or a single bound repo). Requires `view_status`.";
+  } else if (*cmd_filter == "outbox") {
+    msg =
+        "**/outbox** `<list|retry|clear>`\n"
+        "• `/outbox list [repo]` — List halted outbox jobs for this server *(requires "
+        "`view_status`)*.\n"
+        "• `/outbox retry [job_id] [all:true] [repo]` — Re-queue halted job(s) for immediate "
+        "retry *(requires `manage_bindings`)*.\n"
+        "• `/outbox clear [job_id] [all:true] [repo]` — Delete halted job(s) and unblock pending "
+        "updates *(requires `manage_bindings`)*.";
   } else if (*cmd_filter == "import") {
     msg =
         "**/import** `[repo:<owner/repo>]` `[state:open|closed|all]` `[limit:1-100]`\nQueues "
@@ -3765,6 +4104,8 @@ void SyncCoordinator::handle_issue_deleted(const IssueDeletedEvent& ev) {
     db_.delete_thread(th.thread_id);
     json payload = {
         {"thread_id", th.thread_id},
+        {"guild_id", th.guild_id},
+        {"repo", th.repo_full_name},
     };
     outbox_worker_.enqueue(github_ordering_key(ev.repo_full_name, ev.number, th.forum_channel_id),
                            TargetPlatform::Discord, OutboxAction::DeleteDiscordThread,
@@ -5549,6 +5890,107 @@ bool SyncCoordinator::is_unarchive_sync_suppressed(uint64_t thread_id) {
 void SyncCoordinator::clear_unarchive_sync_suppression(uint64_t thread_id) {
   std::lock_guard<std::mutex> lock(pending_mtx_);
   suppress_unarchive_sync_until_.erase(thread_id);
+}
+
+void SyncCoordinator::resolve_outbox_job_metadata(const OutboxJob& job, uint64_t& guild_id,
+                                                  std::string& repo_full_name) const {
+  uint64_t thread_id = 0;
+  uint64_t forum_channel_id = 0;
+
+  const auto p = json::parse(job.payload_json, nullptr, false);
+  if (p.is_object()) {
+    if (guild_id == 0) {
+      guild_id = p.value<uint64_t>("guild_id", 0);
+    }
+    if (repo_full_name.empty()) {
+      repo_full_name = p.value<std::string>("repo", "");
+      if (repo_full_name.empty()) {
+        repo_full_name = p.value<std::string>("repo_full_name", "");
+      }
+    }
+    thread_id = p.value<uint64_t>("thread_id", 0);
+    forum_channel_id = p.value<uint64_t>("forum_channel_id", 0);
+  }
+
+  const std::string_view key(job.ordering_key);
+  auto parse_u64 = [](std::string_view sv) -> uint64_t {
+    uint64_t out = 0;
+    const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), out);
+    return (ec == std::errc{} && ptr == sv.data() + sv.size()) ? out : 0;
+  };
+
+  if (thread_id == 0) {
+    if (key.starts_with("dc2gh:")) {
+      thread_id = parse_u64(key.substr(6));
+    } else if (key.starts_with("dc2dc:")) {
+      thread_id = parse_u64(key.substr(6));
+    }
+  }
+
+  if (key.starts_with("gh:")) {
+    const std::size_t hash_pos = key.find('#', 3);
+    if (hash_pos != std::string_view::npos) {
+      if (repo_full_name.empty()) {
+        repo_full_name = std::string(key.substr(3, hash_pos - 3));
+      }
+      const std::size_t colon_pos = key.find(':', hash_pos + 1);
+      if (colon_pos != std::string_view::npos && forum_channel_id == 0) {
+        forum_channel_id = parse_u64(key.substr(colon_pos + 1));
+      }
+    }
+  }
+
+  if ((guild_id == 0 || repo_full_name.empty()) && thread_id != 0) {
+    if (const auto th = db_.find_thread_by_id(thread_id)) {
+      if (guild_id == 0) {
+        guild_id = th->guild_id;
+      }
+      if (repo_full_name.empty()) {
+        repo_full_name = th->repo_full_name;
+      }
+    }
+  }
+
+  if ((guild_id == 0 || repo_full_name.empty()) && forum_channel_id != 0) {
+    const auto routes = db_.find_routes_by_forum(forum_channel_id);
+    if (!routes.empty()) {
+      if (guild_id == 0) {
+        guild_id = routes.front().guild_id;
+      }
+      if (repo_full_name.empty() && routes.size() == 1) {
+        repo_full_name = routes.front().repo_full_name;
+      }
+    }
+  }
+
+  if (guild_id == 0 && !repo_full_name.empty()) {
+    const auto bindings = db_.find_bindings_by_repo(repo_full_name);
+    if (bindings.size() == 1) {
+      guild_id = bindings.front().guild_id;
+    }
+  }
+}
+
+void SyncCoordinator::backfill_outbox_job_metadata() {
+  try {
+    const auto missing = db_.find_jobs_without_metadata(200);
+    std::size_t updated = 0;
+    for (const auto& job : missing) {
+      uint64_t gid = job.guild_id;
+      std::string repo = job.repo_full_name;
+      resolve_outbox_job_metadata(job, gid, repo);
+      if (gid != job.guild_id || repo != job.repo_full_name) {
+        db_.update_job_metadata(job.id, gid, repo);
+        ++updated;
+      }
+    }
+    if (updated > 0) {
+      Logger::info("[outbox] Backfilled guild/repo metadata on " + std::to_string(updated) +
+                   " queued job(s)");
+    }
+  } catch (const std::exception& ex) {
+    Logger::warn(std::string("[outbox] Failed backfilling outbox job metadata: ") + ex.what());
+  }
 }
 
 }  // namespace syncbot

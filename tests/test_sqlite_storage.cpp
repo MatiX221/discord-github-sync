@@ -313,6 +313,111 @@ void test_role_permissions_crud() {
   db.shutdown();
 }
 
+void test_outbox_scoping_and_admin_actions() {
+  syncbot::SqliteSyncDatabase db(":memory:");
+  db.initialize();
+
+  // Guild 101: two halted jobs across two repos, plus a blocked pending job behind halted_r1.
+  syncbot::OutboxJob halted_r1;
+  halted_r1.guild_id = 101;
+  halted_r1.repo_full_name = "Admin1/Repo1";
+  halted_r1.ordering_key = "gh:Admin1/Repo1#1:500";
+  halted_r1.platform = syncbot::TargetPlatform::Discord;
+  halted_r1.action = syncbot::OutboxAction::EditDiscordMessage;
+  halted_r1.payload_json = "{}";
+  halted_r1.attempts = 3;
+  halted_r1.last_error = "50083: Thread is archived";
+  const int64_t id_r1 = db.insert(halted_r1);
+
+  syncbot::OutboxJob blocked_r1;
+  blocked_r1.guild_id = 101;
+  blocked_r1.repo_full_name = "Admin1/Repo1";
+  blocked_r1.ordering_key = "gh:Admin1/Repo1#1:500";
+  blocked_r1.platform = syncbot::TargetPlatform::Discord;
+  blocked_r1.action = syncbot::OutboxAction::PostDiscordMessage;
+  blocked_r1.payload_json = "{}";
+  blocked_r1.attempts = 0;
+  const int64_t id_blocked_r1 = db.insert(blocked_r1);
+
+  syncbot::OutboxJob halted_r2;
+  halted_r2.guild_id = 101;
+  halted_r2.repo_full_name = "Admin1/Repo2";
+  halted_r2.ordering_key = "dc2gh:777";
+  halted_r2.platform = syncbot::TargetPlatform::GitHub;
+  halted_r2.action = syncbot::OutboxAction::CreateComment;
+  halted_r2.payload_json = "{}";
+  halted_r2.attempts = 4;
+  halted_r2.last_error = "HTTP 403 Forbidden";
+  const int64_t id_r2 = db.insert(halted_r2);
+
+  // Guild 202: separate server's halted job.
+  syncbot::OutboxJob halted_g2;
+  halted_g2.guild_id = 202;
+  halted_g2.repo_full_name = "Admin2/Repo3";
+  halted_g2.ordering_key = "gh:Admin2/Repo3#9:900";
+  halted_g2.platform = syncbot::TargetPlatform::Discord;
+  halted_g2.action = syncbot::OutboxAction::CreateThread;
+  halted_g2.payload_json = "{}";
+  halted_g2.attempts = 3;
+  halted_g2.last_error = "Missing Access";
+  const int64_t id_g2 = db.insert(halted_g2);
+
+  // Legacy job missing metadata -> backfilled to Guild 101 / Admin1/Repo1.
+  syncbot::OutboxJob legacy_job;
+  legacy_job.guild_id = 0;
+  legacy_job.repo_full_name = "";
+  legacy_job.ordering_key = "dc2dc:888";
+  legacy_job.platform = syncbot::TargetPlatform::Discord;
+  legacy_job.action = syncbot::OutboxAction::UpdateDiscordThread;
+  legacy_job.payload_json = R"({"thread_id":888})";
+  legacy_job.attempts = 3;
+  legacy_job.last_error = "legacy error";
+  const int64_t id_legacy = db.insert(legacy_job);
+
+  auto missing = db.find_jobs_without_metadata(50);
+  assert(missing.size() == 1 && missing[0].id == id_legacy);
+  db.update_job_metadata(id_legacy, 101, "Admin1/Repo1");
+  assert(db.find_jobs_without_metadata(50).empty());
+
+  // Guild-level & case-insensitive repo-level isolation.
+  assert(db.pending_job_count(101) == 4);
+  assert(db.failed_job_count(3, 101) == 3);
+  assert(db.pending_job_count(101, "admin1/repo1") == 3);
+  assert(db.failed_job_count(3, 101, "admin1/repo1") == 2);
+  assert(db.failed_job_count(3, 101, "Admin1/Repo2") == 1);
+  assert(db.failed_job_count(3, 202) == 1);
+  assert(db.failed_job_count(3, 202, "Admin1/Repo1") == 0);
+
+  // Cross-guild retry & delete must be rejected.
+  assert(!db.retry_failed_job(id_r1, 202, 3));
+  assert(!db.delete_failed_job(id_r1, 202, 3));
+  // Non-halted job cannot be retried/deleted via halted actions.
+  assert(!db.retry_failed_job(id_blocked_r1, 101, 3));
+  assert(!db.delete_failed_job(id_blocked_r1, 101, 3));
+
+  // Retry single halted job in guild 101 -> becomes claimable with attempts=0.
+  assert(db.retry_failed_job(id_legacy, 101, 3));
+  assert(db.failed_job_count(3, 101, "Admin1/Repo1") == 1);
+  auto claimed = db.claim_next_ready_job(1000, 3);
+  assert(claimed.has_value());
+  assert(claimed->guild_id == 101 || claimed->guild_id == 202);
+
+  // Delete halted job id_r1 (the head blocker) -> id_blocked_r1 can finish normally.
+  assert(db.delete_failed_job(id_r1, 101, 3));
+  assert(db.failed_job_count(3, 101, "Admin1/Repo1") == 0);
+
+  // Bulk delete remaining halted jobs for Admin1/Repo2 only (leaves guild 202 untouched).
+  assert(db.delete_failed_jobs(101, 3, "admin1/repo2") == 1);
+  assert(db.failed_job_count(3, 101) == 0);
+  assert(db.failed_job_count(3, 202) == 1);
+  assert(db.retry_failed_jobs(202, 3) == 1);
+  assert(db.failed_job_count(3, 202) == 0);
+  (void)id_r2;
+  (void)id_g2;
+
+  db.shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -320,6 +425,7 @@ int main() {
   test_threads_messages_routes_and_verifications();
   test_outbox_fifo_and_halt();
   test_role_permissions_crud();
+  test_outbox_scoping_and_admin_actions();
   std::cout << "test_sqlite_storage: ALL PASSED\n";
   return 0;
 }

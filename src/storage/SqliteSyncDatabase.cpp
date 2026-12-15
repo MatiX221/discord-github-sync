@@ -175,6 +175,22 @@ SyncedMessage read_message(const Statement& st) {
   return m;
 }
 
+OutboxJob read_outbox_job(Statement& st) {
+  OutboxJob job;
+  job.id = st.col_int64(0);
+  job.ordering_key = st.col_text(1);
+  job.platform = target_platform_from_string(st.col_text(2));
+  job.action = outbox_action_from_string(st.col_text(3));
+  job.payload_json = st.col_text(4);
+  job.attempts = st.col_int(5);
+  job.next_run_at = st.col_int64(6);
+  job.last_error = st.col_text(7);
+  job.created_at = st.col_int64(8);
+  job.guild_id = st.col_uint64(9);
+  job.repo_full_name = st.col_text(10);
+  return job;
+}
+
 void ensure_column_exists(sqlite3* db, const char* table_name, const char* column_name,
                           const char* alter_sql) {
   std::string pragma = std::string("PRAGMA table_info(") + table_name + ");";
@@ -357,6 +373,8 @@ void SqliteSyncDatabase::initialize() {
 
     CREATE TABLE IF NOT EXISTS outbox_jobs (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
+      guild_id INTEGER NOT NULL DEFAULT 0,
+      repo_full_name TEXT NOT NULL DEFAULT '',
       ordering_key TEXT NOT NULL,
       platform TEXT NOT NULL,
       action TEXT NOT NULL,
@@ -393,6 +411,13 @@ void SqliteSyncDatabase::initialize() {
   ensure_column_exists(
       db_, "pending_verifications", "purpose",
       "ALTER TABLE pending_verifications ADD COLUMN purpose TEXT NOT NULL DEFAULT 'bind';");
+  ensure_column_exists(db_, "outbox_jobs", "guild_id",
+                       "ALTER TABLE outbox_jobs ADD COLUMN guild_id INTEGER NOT NULL DEFAULT 0;");
+  ensure_column_exists(
+      db_, "outbox_jobs", "repo_full_name",
+      "ALTER TABLE outbox_jobs ADD COLUMN repo_full_name TEXT NOT NULL DEFAULT '';");
+  exec_sql(
+      "CREATE INDEX IF NOT EXISTS idx_outbox_guild_repo ON outbox_jobs(guild_id, repo_full_name);");
   Logger::info("[sqlite] Schema verified");
 }
 
@@ -556,17 +581,22 @@ int64_t SqliteSyncDatabase::insert(const OutboxJob& job) {
   std::lock_guard<std::mutex> lock(mtx_);
   const int64_t created = job.created_at > 0 ? job.created_at : current_epoch_seconds();
   Statement st(db_, R"sql(
-    INSERT INTO outbox_jobs (ordering_key, platform, action, payload_json, attempts, next_run_at, last_error, created_at)
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);
+    INSERT INTO outbox_jobs (
+      guild_id, repo_full_name, ordering_key, platform, action, payload_json,
+      attempts, next_run_at, last_error, created_at
+    )
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);
   )sql");
-  st.bind_text(1, job.ordering_key);
-  st.bind_text(2, target_platform_to_string(job.platform));
-  st.bind_text(3, outbox_action_to_string(job.action));
-  st.bind_text(4, job.payload_json);
-  st.bind_int(5, job.attempts);
-  st.bind_int64(6, job.next_run_at);
-  st.bind_text(7, job.last_error);
-  st.bind_int64(8, created);
+  st.bind_uint64(1, job.guild_id);
+  st.bind_text(2, job.repo_full_name);
+  st.bind_text(3, job.ordering_key);
+  st.bind_text(4, target_platform_to_string(job.platform));
+  st.bind_text(5, outbox_action_to_string(job.action));
+  st.bind_text(6, job.payload_json);
+  st.bind_int(7, job.attempts);
+  st.bind_int64(8, job.next_run_at);
+  st.bind_text(9, job.last_error);
+  st.bind_int64(10, created);
   st.step_done();
   return sqlite3_last_insert_rowid(db_);
 }
@@ -1264,7 +1294,8 @@ std::optional<OutboxJob> SqliteSyncDatabase::claim_next_ready_job(int64_t now_ep
                                                                   int max_attempts) {
   std::lock_guard<std::mutex> lock(mtx_);
   Statement st(db_, R"sql(
-    SELECT j.id, j.ordering_key, j.platform, j.action, j.payload_json, j.attempts, j.next_run_at, j.last_error, j.created_at
+    SELECT j.id, j.ordering_key, j.platform, j.action, j.payload_json, j.attempts, j.next_run_at,
+           j.last_error, j.created_at, j.guild_id, j.repo_full_name
     FROM outbox_jobs j
     WHERE j.id = (
       SELECT MIN(j2.id) FROM outbox_jobs j2
@@ -1280,18 +1311,7 @@ std::optional<OutboxJob> SqliteSyncDatabase::claim_next_ready_job(int64_t now_ep
   if (!st.step_row()) {
     return std::nullopt;
   }
-
-  OutboxJob job;
-  job.id = st.col_int64(0);
-  job.ordering_key = st.col_text(1);
-  job.platform = target_platform_from_string(st.col_text(2));
-  job.action = outbox_action_from_string(st.col_text(3));
-  job.payload_json = st.col_text(4);
-  job.attempts = st.col_int(5);
-  job.next_run_at = st.col_int64(6);
-  job.last_error = st.col_text(7);
-  job.created_at = st.col_int64(8);
-  return job;
+  return read_outbox_job(st);
 }
 
 void SqliteSyncDatabase::complete_job(int64_t job_id) {
@@ -1301,52 +1321,166 @@ void SqliteSyncDatabase::complete_job(int64_t job_id) {
   st.step_done();
 }
 
-size_t SqliteSyncDatabase::pending_job_count() {
-  std::lock_guard<std::mutex> lock(mtx_);
-  Statement st(db_, "SELECT COUNT(*) FROM outbox_jobs;");
-  if (st.step_row()) {
-    return static_cast<size_t>(st.col_int64(0));
-  }
-  return 0;
-}
-
-size_t SqliteSyncDatabase::failed_job_count(int max_attempts) {
-  std::lock_guard<std::mutex> lock(mtx_);
-  Statement st(db_, "SELECT COUNT(*) FROM outbox_jobs WHERE attempts >= ?1;");
-  st.bind_int(1, max_attempts);
-  if (st.step_row()) {
-    return static_cast<size_t>(st.col_int64(0));
-  }
-  return 0;
-}
-
-std::vector<OutboxJob> SqliteSyncDatabase::find_failed_jobs(int max_attempts, size_t limit) {
+size_t SqliteSyncDatabase::pending_job_count(std::optional<uint64_t> guild_id,
+                                             const std::optional<std::string>& repo_full_name) {
   std::lock_guard<std::mutex> lock(mtx_);
   Statement st(db_, R"sql(
-    SELECT id, ordering_key, platform, action, payload_json, attempts, next_run_at, last_error, created_at
-    FROM outbox_jobs
+    SELECT COUNT(*) FROM outbox_jobs
+    WHERE (?1 = 0 OR guild_id = ?2)
+      AND (?3 = 0 OR LOWER(repo_full_name) = LOWER(?4));
+  )sql");
+  st.bind_int(1, guild_id.has_value() ? 1 : 0);
+  st.bind_uint64(2, guild_id.value_or(0));
+  st.bind_int(3, repo_full_name.has_value() ? 1 : 0);
+  st.bind_text(4, repo_full_name.value_or(""));
+  if (st.step_row()) {
+    return static_cast<size_t>(st.col_int64(0));
+  }
+  return 0;
+}
+
+size_t SqliteSyncDatabase::failed_job_count(int max_attempts, std::optional<uint64_t> guild_id,
+                                            const std::optional<std::string>& repo_full_name) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  Statement st(db_, R"sql(
+    SELECT COUNT(*) FROM outbox_jobs
     WHERE attempts >= ?1
-    ORDER BY id DESC
-    LIMIT ?2;
+      AND (?2 = 0 OR guild_id = ?3)
+      AND (?4 = 0 OR LOWER(repo_full_name) = LOWER(?5));
   )sql");
   st.bind_int(1, max_attempts);
-  st.bind_int64(2, static_cast<int64_t>(limit));
+  st.bind_int(2, guild_id.has_value() ? 1 : 0);
+  st.bind_uint64(3, guild_id.value_or(0));
+  st.bind_int(4, repo_full_name.has_value() ? 1 : 0);
+  st.bind_text(5, repo_full_name.value_or(""));
+  if (st.step_row()) {
+    return static_cast<size_t>(st.col_int64(0));
+  }
+  return 0;
+}
+
+std::vector<OutboxJob> SqliteSyncDatabase::find_failed_jobs(
+    int max_attempts, size_t limit, std::optional<uint64_t> guild_id,
+    const std::optional<std::string>& repo_full_name) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  Statement st(db_, R"sql(
+    SELECT id, ordering_key, platform, action, payload_json, attempts, next_run_at, last_error,
+           created_at, guild_id, repo_full_name
+    FROM outbox_jobs
+    WHERE attempts >= ?1
+      AND (?2 = 0 OR guild_id = ?3)
+      AND (?4 = 0 OR LOWER(repo_full_name) = LOWER(?5))
+    ORDER BY id DESC
+    LIMIT ?6;
+  )sql");
+  st.bind_int(1, max_attempts);
+  st.bind_int(2, guild_id.has_value() ? 1 : 0);
+  st.bind_uint64(3, guild_id.value_or(0));
+  st.bind_int(4, repo_full_name.has_value() ? 1 : 0);
+  st.bind_text(5, repo_full_name.value_or(""));
+  st.bind_int64(6, static_cast<int64_t>(limit));
 
   std::vector<OutboxJob> out;
   while (st.step_row()) {
-    OutboxJob job;
-    job.id = st.col_int64(0);
-    job.ordering_key = st.col_text(1);
-    job.platform = target_platform_from_string(st.col_text(2));
-    job.action = outbox_action_from_string(st.col_text(3));
-    job.payload_json = st.col_text(4);
-    job.attempts = st.col_int(5);
-    job.next_run_at = st.col_int64(6);
-    job.last_error = st.col_text(7);
-    job.created_at = st.col_int64(8);
-    out.push_back(std::move(job));
+    out.push_back(read_outbox_job(st));
   }
   return out;
+}
+
+std::vector<OutboxJob> SqliteSyncDatabase::find_jobs_without_metadata(size_t limit) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  Statement st(db_, R"sql(
+    SELECT id, ordering_key, platform, action, payload_json, attempts, next_run_at, last_error,
+           created_at, guild_id, repo_full_name
+    FROM outbox_jobs
+    WHERE guild_id = 0 OR repo_full_name = ''
+    ORDER BY id ASC
+    LIMIT ?1;
+  )sql");
+  st.bind_int64(1, static_cast<int64_t>(limit));
+
+  std::vector<OutboxJob> out;
+  while (st.step_row()) {
+    out.push_back(read_outbox_job(st));
+  }
+  return out;
+}
+
+void SqliteSyncDatabase::update_job_metadata(int64_t job_id, uint64_t guild_id,
+                                             const std::string& repo_full_name) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  Statement st(db_, R"sql(
+    UPDATE outbox_jobs
+    SET guild_id = CASE WHEN ?1 != 0 THEN ?1 ELSE guild_id END,
+        repo_full_name = CASE WHEN ?2 != '' THEN ?2 ELSE repo_full_name END
+    WHERE id = ?3;
+  )sql");
+  st.bind_uint64(1, guild_id);
+  st.bind_text(2, repo_full_name);
+  st.bind_int64(3, job_id);
+  st.step_done();
+}
+
+bool SqliteSyncDatabase::retry_failed_job(int64_t job_id, uint64_t guild_id, int max_attempts) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  Statement st(db_, R"sql(
+    UPDATE outbox_jobs
+    SET attempts = 0, next_run_at = 0, last_error = ''
+    WHERE id = ?1 AND guild_id = ?2 AND attempts >= ?3;
+  )sql");
+  st.bind_int64(1, job_id);
+  st.bind_uint64(2, guild_id);
+  st.bind_int(3, max_attempts);
+  st.step_done();
+  return sqlite3_changes(db_) > 0;
+}
+
+size_t SqliteSyncDatabase::retry_failed_jobs(uint64_t guild_id, int max_attempts,
+                                             const std::optional<std::string>& repo_full_name) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  Statement st(db_, R"sql(
+    UPDATE outbox_jobs
+    SET attempts = 0, next_run_at = 0, last_error = ''
+    WHERE guild_id = ?1
+      AND attempts >= ?2
+      AND (?3 = 0 OR LOWER(repo_full_name) = LOWER(?4));
+  )sql");
+  st.bind_uint64(1, guild_id);
+  st.bind_int(2, max_attempts);
+  st.bind_int(3, repo_full_name.has_value() ? 1 : 0);
+  st.bind_text(4, repo_full_name.value_or(""));
+  st.step_done();
+  return static_cast<size_t>(sqlite3_changes(db_));
+}
+
+bool SqliteSyncDatabase::delete_failed_job(int64_t job_id, uint64_t guild_id, int max_attempts) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  Statement st(db_, R"sql(
+    DELETE FROM outbox_jobs
+    WHERE id = ?1 AND guild_id = ?2 AND attempts >= ?3;
+  )sql");
+  st.bind_int64(1, job_id);
+  st.bind_uint64(2, guild_id);
+  st.bind_int(3, max_attempts);
+  st.step_done();
+  return sqlite3_changes(db_) > 0;
+}
+
+size_t SqliteSyncDatabase::delete_failed_jobs(uint64_t guild_id, int max_attempts,
+                                              const std::optional<std::string>& repo_full_name) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  Statement st(db_, R"sql(
+    DELETE FROM outbox_jobs
+    WHERE guild_id = ?1
+      AND attempts >= ?2
+      AND (?3 = 0 OR LOWER(repo_full_name) = LOWER(?4));
+  )sql");
+  st.bind_uint64(1, guild_id);
+  st.bind_int(2, max_attempts);
+  st.bind_int(3, repo_full_name.has_value() ? 1 : 0);
+  st.bind_text(4, repo_full_name.value_or(""));
+  st.step_done();
+  return static_cast<size_t>(sqlite3_changes(db_));
 }
 
 int64_t SqliteSyncDatabase::get_repo_sync_checkpoint(const std::string& repo_full_name) {
