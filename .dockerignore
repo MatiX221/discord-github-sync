@@ -25,6 +25,7 @@ docker-compose*.yaml
 Dockerfile
 Dockerfile.*
 .dockerignore
+cliff.toml
 
 # Build outputs & caches
 build/

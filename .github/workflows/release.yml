@@ -120,6 +120,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push Docker image
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -136,9 +137,18 @@ jobs:
             org.opencontainers.image.title=Discord GitHub Sync
             org.opencontainers.image.description=Bidirectional C++20 sync between GitHub Issues/PRs and Discord Forum channels
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.url=https://github.com/${{ github.repository }}/releases/tag/${{ steps.meta.outputs.target_ref }}
             org.opencontainers.image.revision=${{ steps.meta.outputs.commit_sha }}
             org.opencontainers.image.version=${{ steps.meta.outputs.version }}
             org.opencontainers.image.licenses=GPL-3.0
+
+      - name: Generate release changelog
+        id: changelog
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: orhun/git-cliff-action@v4
+        with:
+          config: cliff.toml
+          args: --current --strip all
 
       - name: Create GitHub Release
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
@@ -146,12 +156,40 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ github.ref_name }}
           TARGET_SHA: ${{ steps.meta.outputs.commit_sha }}
+          IMAGE_NAME: ${{ steps.meta.outputs.image }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+          DOCKER_TAGS: ${{ steps.meta.outputs.tags }}
+          CHANGELOG_CONTENT: ${{ steps.changelog.outputs.content }}
         run: |
           set -euo pipefail
           if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
             echo "Release ${TAG_NAME} already exists; skipping creation."
             exit 0
           fi
+
+          {
+            if [[ -n "${CHANGELOG_CONTENT}" ]]; then
+              printf '%s\n\n' "${CHANGELOG_CONTENT}"
+            fi
+
+            echo "### Container Image"
+            echo ""
+            echo '```bash'
+            echo "docker pull ${IMAGE_NAME}:${TAG_NAME}"
+            echo '```'
+            echo ""
+            FORMATTED_TAGS="$(printf '%s' "${DOCKER_TAGS}" | sed 's/,/`, `/g')"
+            echo "- **Tags:** \`${FORMATTED_TAGS}\`"
+            if [[ -n "${IMAGE_DIGEST}" ]]; then
+              echo "- **Digest:** \`${IMAGE_DIGEST}\`"
+            fi
+
+            PREV_TAG="$(git describe --tags --abbrev=0 "${TAG_NAME}^" --match 'v*' 2>/dev/null || true)"
+            if [[ -n "${PREV_TAG}" ]]; then
+              echo ""
+              echo "**Full Changelog:** https://github.com/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${TAG_NAME}"
+            fi
+          } > /tmp/release-notes.md
 
           EXTRA_ARGS=()
           if [[ "${TAG_NAME}" == *-* ]]; then
@@ -161,5 +199,5 @@ jobs:
           gh release create "${TAG_NAME}" \
             --target "${TARGET_SHA}" \
             --title "${TAG_NAME}" \
-            --generate-notes \
+            --notes-file /tmp/release-notes.md \
             "${EXTRA_ARGS[@]}"
