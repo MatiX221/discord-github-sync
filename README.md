@@ -34,7 +34,8 @@ A native C++20 daemon built with [D++](https://github.com/brainboxdotcc/DPP) tha
     - [Using Standalone Docker](#using-standalone-docker)
     - [Building from Source](#building-from-source)
       - [Building with Docker](#building-with-docker)
-      - [Building Locally (CMake)](#building-locally-cmake)
+      - [Building Locally (CMake Presets)](#building-locally-cmake-presets)
+    - [Cutting Releases](#cutting-releases)
     - [Reverse Proxy Configuration](#reverse-proxy-configuration)
   - [Troubleshooting](#troubleshooting)
   - [Architecture Overview](#architecture-overview)
@@ -276,23 +277,40 @@ docker run -d \
   discord-github-sync:latest
 ```
 
-#### Building Locally (CMake)
+#### Building Locally (CMake Presets)
 
-Dependencies required on Linux/MSYS2/Windows: C++20 compiler (`g++` / `clang++` / `MSVC`), CMake `>= 3.22`, OpenSSL, PostgreSQL client (`libpq`), MongoDB C driver (`libmongoc` / `libbson`), SQLite3, and MariaDB/MySQL C client (`SQLite3`, `D++`, `cpp-httplib`, and `mariadb-connector-c` are automatically fetched via `FetchContent` if not installed locally).
+Dependencies required on Linux/MSYS2/Windows: C++20 compiler (`g++` / `clang++` / `MSVC`), CMake `>= 3.22`, Ninja, OpenSSL, PostgreSQL client (`libpq`), MongoDB C driver (`libmongoc` / `libbson`), SQLite3, and MariaDB/MySQL C client (`SQLite3`, `D++`, `cpp-httplib`, and `mariadb-connector-c` are automatically fetched via `FetchContent` if not installed locally).
 
 ```bash
-# Development build (-O0, debug symbols)
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
-cmake --build build --target discord-github-sync -j
+# Development build + tests (-O0, debug symbols, -Wall -Wextra -Werror)
+cmake --preset debug
+cmake --build --preset debug -j
+ctest --preset debug
 
-# Production build (-O2, LTO)
-cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release -DENABLE_LTO=ON
-cmake --build build-release --target discord-github-sync -j
+# Optional ASan/UBSan sanitizers in Debug/CI builds:
+cmake --preset debug -DENABLE_SANITIZERS=ON
+cmake --build --preset debug -j
+ctest --preset debug
 
-# Unit tests (CTest)
-cmake -S . -B build-tests -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTS=ON
-cmake --build build-tests -j
-ctest --test-dir build-tests --output-on-failure
+# Production build (-O2, LTO, stripped binary)
+cmake --preset release
+cmake --build --preset release -j
+```
+
+CLI inspection flags supported by the built binary:
+
+```bash
+./build/debug/discord-github-sync --version
+./build/debug/discord-github-sync --help
+```
+
+### Cutting Releases
+
+Annotated `v*` tags trigger [`.github/workflows/release.yml`](./.github/workflows/release.yml), which builds `ghcr.io/matix221/discord-github-sync:<tag>` (and updates `:latest` on stable releases), attaches provenance/SBOM attestations, and creates a GitHub Release:
+
+```bash
+git tag -a v1.0.0 -m "v1.0.0"
+git push origin v1.0.0
 ```
 
 ### Reverse Proxy Configuration
@@ -348,8 +366,10 @@ Endpoints exposed by the HTTP server:
 
 ```text
 src/
-├── main.cpp                  # Entrypoint, signal handling, lifecycle wiring
+├── main.cpp                  # Entrypoint, unbuffered stdio, signal handling, lifecycle wiring
+├── cli/                      # CLI option handling (--help, --version)
 ├── config/                   # Typed env loader (AppConfig, ConfigLoader)
+├── logging/                  # Thread-safe console & size-capped file Logger
 ├── models/                   # Domain types, routes, outbox actions, enum codecs
 ├── storage/                  # ISyncDatabase interface, DatabaseFactory, SQLite, PostgreSQL, MySQL & MongoDB backends
 ├── auth/                     # PAT, RS256 JWT GitHub App auth, HybridAuthProvider, HMAC check

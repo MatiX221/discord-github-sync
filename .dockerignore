@@ -32,8 +32,11 @@ build-*/
 cmake-build-*/
 out/
 _deps/
+.ccache/
 CMakeCache.txt
 CMakeFiles/
+CMakePresets.json
+CMakeUserPresets.json
 cmake_install.cmake
 install_manifest.txt
 compile_commands.json
