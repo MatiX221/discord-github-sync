@@ -1,38 +1,82 @@
 cmake_minimum_required(VERSION 3.22)
 
-set(_syncbot_cli_version "")
+set(_syncbot_resolved_version "")
 if(DEFINED PROJECT_VERSION AND NOT "${PROJECT_VERSION}" STREQUAL "")
-  string(REGEX REPLACE "^v" "" _syncbot_cli_version "${PROJECT_VERSION}")
+  string(REGEX REPLACE "^v" "" _syncbot_resolved_version "${PROJECT_VERSION}")
 endif()
 
-project(discord-github-sync VERSION 0.1.0 LANGUAGES C CXX)
-
-if(NOT "${_syncbot_cli_version}" STREQUAL "")
-  set(PROJECT_VERSION "${_syncbot_cli_version}")
-endif()
-
+find_package(Git QUIET)
 set(_syncbot_git_sha "")
 if(DEFINED GIT_COMMIT_SHA AND NOT "${GIT_COMMIT_SHA}" STREQUAL "")
   set(_syncbot_git_sha "${GIT_COMMIT_SHA}")
-else()
-  find_package(Git QUIET)
-  if(Git_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
-    execute_process(
-      COMMAND "${GIT_EXECUTABLE}" rev-parse --short HEAD
-      WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-      OUTPUT_VARIABLE _syncbot_git_sha
-      OUTPUT_STRIP_TRAILING_WHITESPACE
-      ERROR_QUIET
-      RESULT_VARIABLE _syncbot_git_res
-    )
-    if(NOT _syncbot_git_res EQUAL 0)
-      set(_syncbot_git_sha "")
-    endif()
+elseif(Git_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
+  execute_process(
+    COMMAND "${GIT_EXECUTABLE}" rev-parse --short HEAD
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    OUTPUT_VARIABLE _syncbot_git_sha
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+    RESULT_VARIABLE _syncbot_git_res
+  )
+  if(NOT _syncbot_git_res EQUAL 0)
+    set(_syncbot_git_sha "")
   endif()
 endif()
 if("${_syncbot_git_sha}" STREQUAL "")
   set(_syncbot_git_sha "unknown")
 endif()
+
+if("${_syncbot_resolved_version}" STREQUAL ""
+   AND Git_FOUND
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
+  execute_process(
+    COMMAND "${GIT_EXECUTABLE}" describe --tags --exact-match --match "v[0-9]*" HEAD
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    OUTPUT_VARIABLE _syncbot_exact_tag
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+    RESULT_VARIABLE _syncbot_exact_res
+  )
+  if(_syncbot_exact_res EQUAL 0 AND NOT "${_syncbot_exact_tag}" STREQUAL "")
+    string(REGEX REPLACE "^v" "" _syncbot_resolved_version "${_syncbot_exact_tag}")
+  else()
+    execute_process(
+      COMMAND "${GIT_EXECUTABLE}" describe --tags --abbrev=0 --match "v[0-9]*" HEAD
+      WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+      OUTPUT_VARIABLE _syncbot_latest_tag
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      ERROR_QUIET
+      RESULT_VARIABLE _syncbot_latest_res
+    )
+    if(_syncbot_latest_res EQUAL 0 AND NOT "${_syncbot_latest_tag}" STREQUAL "")
+      string(REGEX REPLACE "^v" "" _syncbot_base_ver "${_syncbot_latest_tag}")
+      execute_process(
+        COMMAND "${GIT_EXECUTABLE}" rev-list "${_syncbot_latest_tag}..HEAD" --count
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        OUTPUT_VARIABLE _syncbot_ahead_count
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+        RESULT_VARIABLE _syncbot_ahead_res
+      )
+      if(_syncbot_ahead_res EQUAL 0 AND _syncbot_ahead_count GREATER 0)
+        set(_syncbot_resolved_version "${_syncbot_base_ver}+${_syncbot_ahead_count}")
+      else()
+        set(_syncbot_resolved_version "${_syncbot_base_ver}")
+      endif()
+    endif()
+  endif()
+endif()
+
+set(_syncbot_cmake_version "0.1.0")
+if("${_syncbot_resolved_version}" MATCHES "^([0-9]+(\\.[0-9]+){0,3})")
+  set(_syncbot_cmake_version "${CMAKE_MATCH_1}")
+elseif("${_syncbot_resolved_version}" STREQUAL "")
+  set(_syncbot_resolved_version "${_syncbot_cmake_version}")
+endif()
+
+project(discord-github-sync VERSION ${_syncbot_cmake_version} LANGUAGES C CXX)
+
+set(PROJECT_VERSION "${_syncbot_resolved_version}")
 set(GIT_COMMIT_SHA "${_syncbot_git_sha}")
 
 configure_file(
