@@ -14,9 +14,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-and-test:
-    name: GCC Debug (-Werror) & Release
+  build:
+    name: GCC (${{ matrix.label }})
     runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - preset: ci
+            label: Debug -Werror & Tests
+            run_tests: true
+          - preset: release
+            label: Release LTO
+            run_tests: false
 
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
@@ -50,33 +61,27 @@ jobs:
         with:
           path: |
             .ccache
-            build/ci/_deps
-            build/release/_deps
-          key: ${{ runner.os }}-gcc-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json') }}-${{ github.sha }}
+            build/${{ matrix.preset }}/_deps
+          key: ${{ runner.os }}-gcc-${{ matrix.preset }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json') }}-${{ github.sha }}
           restore-keys: |
-            ${{ runner.os }}-gcc-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json') }}-
-            ${{ runner.os }}-gcc-
+            ${{ runner.os }}-gcc-${{ matrix.preset }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json') }}-
+            ${{ runner.os }}-gcc-${{ matrix.preset }}-
 
-      - name: Configure and build Debug (-Werror)
+      - name: Configure and build (${{ matrix.preset }})
         run: |
-          cmake --preset ci \
+          cmake --preset ${{ matrix.preset }} \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          cmake --build --preset ci -j"$(nproc)"
+          cmake --build --preset ${{ matrix.preset }} -j"$(nproc)"
 
-      - name: Run unit tests (CTest) and CLI smoke check
-        run: |
-          ctest --preset ci --output-on-failure
-          ./build/ci/discord-github-sync --version
-          ./build/ci/discord-github-sync --help >/dev/null
+      - name: Run unit tests (CTest)
+        if: matrix.run_tests
+        run: ctest --preset ${{ matrix.preset }} --output-on-failure
 
-      - name: Configure and build Release
+      - name: Smoke check CLI binary
         run: |
-          cmake --preset release \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          cmake --build --preset release -j"$(nproc)"
-          ./build/release/discord-github-sync --version
+          ./build/${{ matrix.preset }}/discord-github-sync --version
+          ./build/${{ matrix.preset }}/discord-github-sync --help >/dev/null
 
       - name: Show ccache statistics
         if: always()
