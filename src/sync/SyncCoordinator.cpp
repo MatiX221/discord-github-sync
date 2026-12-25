@@ -406,10 +406,9 @@ void append_dup_thread_suffix(std::vector<DiscordComponentMessage>& chunks,
     return;
   }
   auto& last = chunks.back();
-  const std::string clean_suffix =
-      (!dup_thread_suffix.empty() && dup_thread_suffix.front() == '\n')
-          ? dup_thread_suffix.substr(1)
-          : dup_thread_suffix;
+  const std::string clean_suffix = (!dup_thread_suffix.empty() && dup_thread_suffix.front() == '\n')
+                                       ? dup_thread_suffix.substr(1)
+                                       : dup_thread_suffix;
   if (!last.blocks.empty() && !last.blocks.back().is_media_gallery &&
       last.total_text_chars() + dup_thread_suffix.size() <=
           MarkdownTranslator::kDefaultComponentsV2CharLimit) {
@@ -1702,10 +1701,9 @@ void SyncCoordinator::handle_unbind_command(const dpp::slashcommand_t& event) {
             {"repo", resolved_repo},
             {"thread_id", th.thread_id},
             {"forum_channel_id", th.forum_channel_id},
-            {"components_v2",
-             serialize_component_blocks(text_to_component_blocks(
-                 "Sync for `" + resolved_repo + "` was unbound by **" + actor +
-                 "**; archiving and locking this thread."))},
+            {"components_v2", serialize_component_blocks(text_to_component_blocks(
+                                  "Sync for `" + resolved_repo + "` was unbound by **" + actor +
+                                  "**; archiving and locking this thread."))},
         };
         outbox_worker_.enqueue(discord_to_discord_key(th.thread_id), TargetPlatform::Discord,
                                OutboxAction::PostDiscordMessage, notice.dump());
@@ -1875,8 +1873,8 @@ void SyncCoordinator::handle_create_command(const dpp::slashcommand_t& event) {
         return discord_adapter_.create_forum_tag(fid, lbl);
       });
 
-  auto dc_res = discord_adapter_.create_forum_thread(
-      issue_route->forum_channel_id, thread_title, starter_chunks.front().blocks, tag_ids);
+  auto dc_res = discord_adapter_.create_forum_thread(issue_route->forum_channel_id, thread_title,
+                                                     starter_chunks.front().blocks, tag_ids);
   if (!dc_res.ok || dc_res.thread_id == 0) {
     guard.release();
     Logger::error("[create] Created " + repo + "#" + std::to_string(gh_res.issue_number) +
@@ -3438,6 +3436,46 @@ void SyncCoordinator::on_discord_message_create(const DiscordMessageEvent& event
       translated, event.author_username, event.author_avatar_url, false);
 
   if (thread_opt.has_value()) {
+    if (thread_opt->state == IssueState::Closed) {
+      clear_unarchive_sync_suppression(event.channel_id);
+      thread_opt->state = IssueState::Open;
+      const auto cur_tags = TagSyncMapper::parse_tags_json(thread_opt->applied_tags_json);
+      const auto next_tags =
+          compute_lifecycle_tags(thread_opt->forum_channel_id, cur_tags, false, std::nullopt);
+      std::optional<std::vector<uint64_t>> tags_to_apply;
+      if (!TagSyncMapper::tag_sets_equal(next_tags, cur_tags)) {
+        thread_opt->applied_tags_json = TagSyncMapper::serialize_tags_json(next_tags);
+        tags_to_apply = next_tags;
+      }
+      db_.update(*thread_opt);
+
+      json reopen_gh = {
+          {"guild_id", thread_opt->guild_id},
+          {"repo", thread_opt->repo_full_name},
+          {"number", thread_opt->number},
+          {"state", issue_state_to_string(IssueState::Open)},
+      };
+      outbox_worker_.enqueue(discord_to_github_key(event.channel_id), TargetPlatform::GitHub,
+                             OutboxAction::SetIssueState, reopen_gh.dump());
+
+      json unlock_dc = {
+          {"thread_id", thread_opt->thread_id},
+          {"guild_id", thread_opt->guild_id},
+          {"archived", false},
+          {"locked", false},
+      };
+      if (tags_to_apply.has_value()) {
+        unlock_dc["applied_tags"] = *tags_to_apply;
+      }
+      outbox_worker_.enqueue(discord_to_discord_key(event.channel_id), TargetPlatform::Discord,
+                             OutboxAction::UpdateDiscordThread, unlock_dc.dump());
+      Logger::info(
+          "[sync] Reopening closed issue & unlocking thread before syncing Discord "
+          "message (thread=" +
+          std::to_string(event.channel_id) + ", repo=" + thread_opt->repo_full_name + "#" +
+          std::to_string(thread_opt->number) + ")");
+    }
+
     SyncedMessage rec;
     rec.discord_message_id = event.message_id;
     rec.thread_id = event.channel_id;
@@ -3577,6 +3615,7 @@ void SyncCoordinator::on_discord_thread_update(const DiscordThreadEvent& event) 
   }
 
   bool dirty = false;
+  bool unlock_thread_on_reopen = false;
   std::optional<std::vector<uint64_t>> lifecycle_tags_to_apply;
   IssueState desired_state = event.archived ? IssueState::Closed : IssueState::Open;
   if (desired_state == IssueState::Open && thread_opt->state == IssueState::Closed &&
@@ -3586,6 +3625,9 @@ void SyncCoordinator::on_discord_thread_update(const DiscordThreadEvent& event) 
   if (desired_state != thread_opt->state) {
     thread_opt->state = desired_state;
     dirty = true;
+    if (desired_state == IssueState::Open && event.locked) {
+      unlock_thread_on_reopen = true;
+    }
 
     const auto cur_tags = TagSyncMapper::parse_tags_json(thread_opt->applied_tags_json);
     const auto next_tags = compute_lifecycle_tags(
@@ -3610,14 +3652,20 @@ void SyncCoordinator::on_discord_thread_update(const DiscordThreadEvent& event) 
                  "#" + std::to_string(thread_opt->number));
   }
 
-  if (lifecycle_tags_to_apply.has_value()) {
-    json tag_payload = {
+  if (lifecycle_tags_to_apply.has_value() || unlock_thread_on_reopen) {
+    json update_payload = {
         {"thread_id", thread_opt->thread_id},
         {"guild_id", thread_opt->guild_id},
-        {"applied_tags", *lifecycle_tags_to_apply},
     };
+    if (lifecycle_tags_to_apply.has_value()) {
+      update_payload["applied_tags"] = *lifecycle_tags_to_apply;
+    }
+    if (unlock_thread_on_reopen) {
+      update_payload["archived"] = false;
+      update_payload["locked"] = false;
+    }
     outbox_worker_.enqueue(discord_to_discord_key(thread_opt->thread_id), TargetPlatform::Discord,
-                           OutboxAction::UpdateDiscordThread, tag_payload.dump());
+                           OutboxAction::UpdateDiscordThread, update_payload.dump());
   }
 
   if (!event.name.empty() && event.name != thread_opt->title) {
@@ -3871,8 +3919,7 @@ void SyncCoordinator::enqueue_github_to_discord_issue(const IssueOpenedEvent& ev
   const std::string header = "**" + ev.author + "** opened on GitHub" +
                              (ev.html_url.empty() ? "" : " ([View](" + ev.html_url + "))") +
                              ":\n\n";
-  const std::string full_body =
-      header + (ev.body.empty() ? "*No description provided.*" : ev.body);
+  const std::string full_body = header + (ev.body.empty() ? "*No description provided.*" : ev.body);
   ComponentsV2PackOptions starter_opts;
   starter_opts.empty_placeholder = "*No description provided.*";
   const auto starter_chunks = MarkdownTranslator::split_github_to_discord_components(
@@ -3943,8 +3990,8 @@ void SyncCoordinator::enqueue_starter_body_edit(const SyncedThread& th,
   ComponentsV2PackOptions opts;
   opts.empty_placeholder = "*No description provided.*";
   const auto chosen = MarkdownTranslator::reconcile_components_for_edit(
-      raw_body, starter_msgs.size(), GitHubToDiscordContext{repo_full_name}, opts,
-      existing_anchors, 0);
+      raw_body, starter_msgs.size(), GitHubToDiscordContext{repo_full_name}, opts, existing_anchors,
+      0);
 
   const std::size_t shared = std::min(starter_msgs.size(), chosen.size());
   for (std::size_t i = 0; i < shared; ++i) {
@@ -4479,12 +4526,40 @@ void SyncCoordinator::handle_pull_request_synchronized(const PullRequestSynchron
 bool SyncCoordinator::enqueue_github_comment_to_route(const CommentCreatedEvent& ev,
                                                       const ChannelRoute& route) {
   const auto dup_ref = extract_duplicate_reference(ev.body);
+  auto target_thread_opt =
+      db_.find_thread_by_issue(ev.repo_full_name, ev.number, route.forum_channel_id);
   if (dup_ref.has_value() && trim_ascii(ev.body) == "Duplicate of #" + std::to_string(*dup_ref)) {
-    if (auto th = db_.find_thread_by_issue(ev.repo_full_name, ev.number, route.forum_channel_id);
-        th.has_value() && th->state == IssueState::Closed) {
+    if (target_thread_opt.has_value() && target_thread_opt->state == IssueState::Closed) {
       // Avoid duplicating the system notice already posted by `/mark duplicate` on Discord.
       return false;
     }
+  }
+
+  // If a comment arrives from GitHub on a closed synced thread, unarchive and unlock the
+  // Discord thread BEFORE posting the comment so it isn't left open-but-locked or rejected.
+  if (target_thread_opt.has_value() && target_thread_opt->state == IssueState::Closed) {
+    clear_unarchive_sync_suppression(target_thread_opt->thread_id);
+    const auto cur_tags = TagSyncMapper::parse_tags_json(target_thread_opt->applied_tags_json);
+    const auto next_tags =
+        compute_lifecycle_tags(target_thread_opt->forum_channel_id, cur_tags, false, std::nullopt);
+    json unlock_payload = {
+        {"thread_id", target_thread_opt->thread_id},
+        {"guild_id", target_thread_opt->guild_id},
+        {"archived", false},
+        {"locked", false},
+        {"sync_state", "open"},
+    };
+    if (!TagSyncMapper::tag_sets_equal(next_tags, cur_tags)) {
+      target_thread_opt->applied_tags_json = TagSyncMapper::serialize_tags_json(next_tags);
+      db_.update(*target_thread_opt);
+      unlock_payload["applied_tags"] = next_tags;
+    }
+    outbox_worker_.enqueue(
+        github_ordering_key(ev.repo_full_name, ev.number, route.forum_channel_id),
+        TargetPlatform::Discord, OutboxAction::UpdateDiscordThread, unlock_payload.dump());
+    Logger::info("[sync] Queued thread unarchive/unlock before syncing GitHub comment (thread=" +
+                 std::to_string(target_thread_opt->thread_id) + ", repo=" + ev.repo_full_name +
+                 "#" + std::to_string(ev.number) + ")");
   }
 
   auto chunks = MarkdownTranslator::split_github_to_discord_components(
@@ -5259,19 +5334,29 @@ JobExecutionResult SyncCoordinator::run_post_discord_message(const OutboxJob& jo
     res = discord_adapter_.post_components_message(thread_id, bot_blocks, reply_to);
   };
 
+  const bool is_comment = p.contains("github_comment_id") && !is_starter_overflow;
   attempt_webhook_post();
   if (!res.ok && res.thread_archived && thread_id != 0) {
     const auto th_opt = db_.find_thread_by_id(thread_id);
     const uint64_t th_guild_id = th_opt ? th_opt->guild_id : 0;
-    suppress_unarchive_sync(thread_id);
-    auto unarch = discord_adapter_.edit_thread(thread_id, th_guild_id, std::nullopt, false,
-                                               std::nullopt, std::nullopt);
+    if (is_comment) {
+      clear_unarchive_sync_suppression(thread_id);
+    } else {
+      suppress_unarchive_sync(thread_id);
+    }
+    auto unarch = discord_adapter_.edit_thread(
+        thread_id, th_guild_id, std::nullopt, false,
+        is_comment ? std::optional<bool>(false) : std::nullopt, std::nullopt);
     if (unarch.ok) {
       attempt_webhook_post();
       if (!res.ok && !res.retryable) {
         attempt_fallback_post();
       }
-      if (th_opt && th_opt->state == IssueState::Closed) {
+      if (is_comment && th_opt && th_opt->state == IssueState::Closed) {
+        auto updated_th = *th_opt;
+        updated_th.state = IssueState::Open;
+        db_.update(updated_th);
+      } else if (!is_comment && th_opt && th_opt->state == IssueState::Closed) {
         discord_adapter_.edit_thread(thread_id, th_guild_id, std::nullopt, true, std::nullopt,
                                      std::nullopt);
       }
@@ -5281,12 +5366,21 @@ JobExecutionResult SyncCoordinator::run_post_discord_message(const OutboxJob& jo
     if (!res.ok && res.thread_archived && thread_id != 0) {
       const auto th_opt = db_.find_thread_by_id(thread_id);
       const uint64_t th_guild_id = th_opt ? th_opt->guild_id : 0;
-      suppress_unarchive_sync(thread_id);
-      auto unarch = discord_adapter_.edit_thread(thread_id, th_guild_id, std::nullopt, false,
-                                                 std::nullopt, std::nullopt);
+      if (is_comment) {
+        clear_unarchive_sync_suppression(thread_id);
+      } else {
+        suppress_unarchive_sync(thread_id);
+      }
+      auto unarch = discord_adapter_.edit_thread(
+          thread_id, th_guild_id, std::nullopt, false,
+          is_comment ? std::optional<bool>(false) : std::nullopt, std::nullopt);
       if (unarch.ok) {
         attempt_fallback_post();
-        if (th_opt && th_opt->state == IssueState::Closed) {
+        if (is_comment && th_opt && th_opt->state == IssueState::Closed) {
+          auto updated_th = *th_opt;
+          updated_th.state = IssueState::Open;
+          db_.update(updated_th);
+        } else if (!is_comment && th_opt && th_opt->state == IssueState::Closed) {
           discord_adapter_.edit_thread(thread_id, th_guild_id, std::nullopt, true, std::nullopt,
                                        std::nullopt);
         }
