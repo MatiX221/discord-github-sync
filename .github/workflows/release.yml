@@ -129,8 +129,8 @@ jobs:
           build-args: |
             PROJECT_VERSION=${{ steps.meta.outputs.version }}
             GIT_COMMIT_SHA=${{ steps.meta.outputs.short_sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=registry,ref=${{ steps.meta.outputs.image }}:buildcache
+          cache-to: type=registry,ref=${{ steps.meta.outputs.image }}:buildcache,mode=max
           provenance: true
           sbom: true
           labels: |
