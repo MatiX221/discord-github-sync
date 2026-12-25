@@ -20,6 +20,11 @@ on:
           - 'auto'
           - 'true'
           - 'false'
+      dry_run:
+        description: 'Build only and update buildcache (do not push image or create GitHub Release)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -124,7 +129,7 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          push: true
+          push: ${{ inputs.dry_run != true }}
           tags: ${{ steps.meta.outputs.tags }}
           build-args: |
             PROJECT_VERSION=${{ steps.meta.outputs.version }}
@@ -144,14 +149,14 @@ jobs:
 
       - name: Generate release changelog
         id: changelog
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true
         uses: orhun/git-cliff-action@v4
         with:
           config: cliff.toml
           args: --current --strip all
 
       - name: Create GitHub Release
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ github.ref_name }}
