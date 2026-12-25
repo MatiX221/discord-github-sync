@@ -117,7 +117,7 @@ public:
                           const std::vector<dpp::command_option_choice>& choices);
 
   DiscordThreadCreateResult create_forum_thread(uint64_t forum_channel_id, const std::string& title,
-                                                const std::string& initial_body,
+                                                const std::vector<DiscordComponentBlock>& blocks,
                                                 const std::vector<uint64_t>& applied_tags);
 
   DiscordSimpleResult edit_thread(uint64_t thread_id, uint64_t guild_id,
@@ -126,25 +126,25 @@ public:
                                   const std::optional<std::vector<uint64_t>>& applied_tags);
   DiscordSimpleResult delete_thread(uint64_t thread_id);
 
-  DiscordMessageResult post_message(uint64_t thread_id, const std::string& content);
-  DiscordSimpleResult edit_message(uint64_t thread_id, uint64_t message_id,
-                                   const std::string& content);
+  DiscordMessageResult post_components_message(
+      uint64_t thread_id, const std::vector<DiscordComponentBlock>& blocks,
+      std::optional<uint64_t> reply_to_message_id = std::nullopt);
+  DiscordSimpleResult edit_components_message(uint64_t thread_id, uint64_t message_id,
+                                              const std::vector<DiscordComponentBlock>& blocks);
   DiscordSimpleResult delete_message(uint64_t thread_id, uint64_t message_id);
 
   // Forum channel webhook support (author-attributed GitHub -> Discord messages)
   std::optional<ForumWebhook> get_or_create_forum_webhook(uint64_t forum_channel_id,
                                                           ISyncDatabase& db);
 
-  DiscordMessageResult execute_webhook_in_thread(const ForumWebhook& webhook, uint64_t thread_id,
-                                                 const std::string& content,
-                                                 const std::string& username,
-                                                 const std::string& avatar_url,
-                                                 const std::string& embed_image_url = "");
+  DiscordMessageResult execute_webhook_components_in_thread(
+      const ForumWebhook& webhook, uint64_t thread_id,
+      const std::vector<DiscordComponentBlock>& blocks, const std::string& username,
+      const std::string& avatar_url);
 
-  DiscordSimpleResult edit_webhook_message_in_thread(const ForumWebhook& webhook,
-                                                     uint64_t thread_id, uint64_t message_id,
-                                                     const std::string& content,
-                                                     const std::string& embed_image_url = "");
+  DiscordSimpleResult edit_webhook_components_in_thread(
+      const ForumWebhook& webhook, uint64_t thread_id, uint64_t message_id,
+      const std::vector<DiscordComponentBlock>& blocks);
 
   DiscordSimpleResult delete_webhook_message_in_thread(const ForumWebhook& webhook,
                                                        uint64_t thread_id, uint64_t message_id);

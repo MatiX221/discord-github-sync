@@ -306,6 +306,123 @@ std::string format_github_actor_link(const std::string& actor, const std::string
   return "[" + actor + "](<" + url + ">)";
 }
 
+constexpr std::size_t kWebhookJumpLinkReserveBytes = 120;
+constexpr std::string_view kOverflowAnchorSuffix = ":ovf";
+
+bool is_overflow_anchor_hash(std::string_view h) {
+  return h.size() >= kOverflowAnchorSuffix.size() &&
+         h.substr(h.size() - kOverflowAnchorSuffix.size()) == kOverflowAnchorSuffix;
+}
+
+std::string make_chunk_content_hash(const DiscordComponentMessage& chunk, bool is_anchor) {
+  std::string h = MarkdownTranslator::content_hash(chunk.canonical_fingerprint_input());
+  if (is_anchor) {
+    h.append(kOverflowAnchorSuffix);
+  }
+  return h;
+}
+
+// Negative sentinel key stored in synced_messages.github_comment_id so starter chunk 0
+// and any starter overflow chunks share one sortable group across all 4 DB backends
+// without requiring schema changes.
+int64_t starter_group_key(uint64_t thread_id) {
+  const uint64_t masked = thread_id & 0x7FFFFFFFFFFFFFFFULL;
+  return (masked == 0) ? -1 : -static_cast<int64_t>(masked);
+}
+
+json serialize_component_blocks(const std::vector<DiscordComponentBlock>& blocks) {
+  json arr = json::array();
+  for (const auto& b : blocks) {
+    if (b.is_media_gallery) {
+      arr.push_back(json{{"type", "gallery"}, {"urls", b.image_urls}});
+    } else {
+      arr.push_back(json{{"type", "text"}, {"text", b.text}});
+    }
+  }
+  return arr;
+}
+
+std::vector<DiscordComponentBlock> deserialize_component_blocks(const json& arr) {
+  std::vector<DiscordComponentBlock> blocks;
+  if (!arr.is_array()) {
+    return blocks;
+  }
+  for (const auto& item : arr) {
+    if (!item.is_object()) {
+      continue;
+    }
+    const std::string type = item.value("type", "");
+    if (type == "gallery") {
+      DiscordComponentBlock b;
+      b.is_media_gallery = true;
+      if (item.contains("urls") && item["urls"].is_array()) {
+        for (const auto& u : item["urls"]) {
+          if (u.is_string()) {
+            b.image_urls.push_back(u.get<std::string>());
+          }
+        }
+      }
+      if (!b.image_urls.empty()) {
+        blocks.push_back(std::move(b));
+      }
+    } else if (type == "text") {
+      const std::string text = item.value("text", "");
+      if (!text.empty()) {
+        blocks.push_back(DiscordComponentBlock{false, text, {}});
+      }
+    }
+  }
+  return blocks;
+}
+
+std::vector<DiscordComponentBlock> text_to_component_blocks(const std::string& text) {
+  return {DiscordComponentBlock{false, text.empty() ? "*Empty message.*" : text, {}}};
+}
+
+void prepend_jump_link(std::vector<DiscordComponentBlock>& blocks, uint64_t guild_id,
+                       uint64_t thread_id, uint64_t prev_msg_id, std::size_t prev_part_number) {
+  const std::string link = "↳ Continued from [part " + std::to_string(prev_part_number) +
+                           "](https://discord.com/channels/" + std::to_string(guild_id) + "/" +
+                           std::to_string(thread_id) + "/" + std::to_string(prev_msg_id) + ")";
+  if (!blocks.empty() && !blocks.front().is_media_gallery) {
+    blocks.front().text = link + "\n" + blocks.front().text;
+  } else {
+    blocks.insert(blocks.begin(), DiscordComponentBlock{false, link, {}});
+  }
+}
+
+void prepend_author_prefix(std::vector<DiscordComponentBlock>& blocks, const std::string& author) {
+  const std::string prefix = "**" + author + "** on GitHub:";
+  if (!blocks.empty() && !blocks.front().is_media_gallery) {
+    blocks.front().text = prefix + "\n" + blocks.front().text;
+  } else {
+    blocks.insert(blocks.begin(), DiscordComponentBlock{false, prefix, {}});
+  }
+}
+
+void append_dup_thread_suffix(std::vector<DiscordComponentMessage>& chunks,
+                              const std::string& dup_thread_suffix) {
+  if (dup_thread_suffix.empty() || chunks.empty()) {
+    return;
+  }
+  auto& last = chunks.back();
+  const std::string clean_suffix =
+      (!dup_thread_suffix.empty() && dup_thread_suffix.front() == '\n')
+          ? dup_thread_suffix.substr(1)
+          : dup_thread_suffix;
+  if (!last.blocks.empty() && !last.blocks.back().is_media_gallery &&
+      last.total_text_chars() + dup_thread_suffix.size() <=
+          MarkdownTranslator::kDefaultComponentsV2CharLimit) {
+    last.blocks.back().text += dup_thread_suffix;
+  } else if (last.blocks.size() < MarkdownTranslator::kDefaultComponentsV2MaxComponents &&
+             last.total_text_chars() + clean_suffix.size() <=
+                 MarkdownTranslator::kDefaultComponentsV2CharLimit) {
+    last.blocks.push_back(DiscordComponentBlock{false, clean_suffix, {}});
+  } else {
+    chunks.push_back(DiscordComponentMessage{{DiscordComponentBlock{false, clean_suffix, {}}}});
+  }
+}
+
 std::optional<uint64_t> parse_thread_id_token(std::string_view raw) {
   std::string s = trim_ascii(raw);
   if (s.size() >= 4 && s.rfind("<#", 0) == 0 && s.back() == '>') {
@@ -1585,8 +1702,10 @@ void SyncCoordinator::handle_unbind_command(const dpp::slashcommand_t& event) {
             {"repo", resolved_repo},
             {"thread_id", th.thread_id},
             {"forum_channel_id", th.forum_channel_id},
-            {"content", "Sync for `" + resolved_repo + "` was unbound by **" + actor +
-                            "**; archiving and locking this thread."},
+            {"components_v2",
+             serialize_component_blocks(text_to_component_blocks(
+                 "Sync for `" + resolved_repo + "` was unbound by **" + actor +
+                 "**; archiving and locking this thread."))},
         };
         outbox_worker_.enqueue(discord_to_discord_key(th.thread_id), TargetPlatform::Discord,
                                OutboxAction::PostDiscordMessage, notice.dump());
@@ -1744,8 +1863,10 @@ void SyncCoordinator::handle_create_command(const dpp::slashcommand_t& event) {
       "**" + author.username + "** opened via `/create`" +
       (gh_res.html_url.empty() ? "" : " ([View on GitHub](" + gh_res.html_url + "))") + ":\n\n" +
       (raw_body.empty() ? "*No description provided.*" : raw_body);
-  const std::string starter_truncated =
-      MarkdownTranslator::truncate_for_discord(starter_text, gh_res.html_url);
+  ComponentsV2PackOptions starter_opts;
+  starter_opts.empty_placeholder = "*No description provided.*";
+  const auto starter_chunks = MarkdownTranslator::split_github_to_discord_components(
+      starter_text, GitHubToDiscordContext{repo}, starter_opts);
 
   const auto forum_tags = discord_adapter_.get_forum_tags(issue_route->forum_channel_id);
   const auto tag_ids = tag_mapper_.github_labels_to_discord_tags(
@@ -1754,8 +1875,8 @@ void SyncCoordinator::handle_create_command(const dpp::slashcommand_t& event) {
         return discord_adapter_.create_forum_tag(fid, lbl);
       });
 
-  auto dc_res = discord_adapter_.create_forum_thread(issue_route->forum_channel_id, thread_title,
-                                                     starter_truncated, tag_ids);
+  auto dc_res = discord_adapter_.create_forum_thread(
+      issue_route->forum_channel_id, thread_title, starter_chunks.front().blocks, tag_ids);
   if (!dc_res.ok || dc_res.thread_id == 0) {
     guard.release();
     Logger::error("[create] Created " + repo + "#" + std::to_string(gh_res.issue_number) +
@@ -1781,17 +1902,35 @@ void SyncCoordinator::handle_create_command(const dpp::slashcommand_t& event) {
       (dc_res.starter_message_id != 0) ? dc_res.starter_message_id : dc_res.thread_id;
   db_.insert(th);
 
+  const int64_t group_key = starter_group_key(dc_res.thread_id);
   if (dc_res.starter_message_id != 0) {
     SyncedMessage starter;
     starter.discord_message_id = dc_res.starter_message_id;
     starter.thread_id = dc_res.thread_id;
+    starter.github_comment_id = group_key;
     starter.is_starter = true;
-    starter.content_hash = MarkdownTranslator::content_hash(actual_gh_body);
+    starter.content_hash =
+        MarkdownTranslator::content_hash(starter_chunks.front().canonical_fingerprint_input());
     starter.author_discord_id = user_id;
     starter.posted_via_user_oauth = posted_via_oauth;
     starter.author_username = author.username;
     starter.author_avatar_url = avatar_url;
     db_.insert(starter);
+  }
+  for (std::size_t i = 1; i < starter_chunks.size(); ++i) {
+    auto follow_res =
+        discord_adapter_.post_components_message(dc_res.thread_id, starter_chunks[i].blocks);
+    if (follow_res.ok && follow_res.message_id != 0) {
+      db_.update_thread_last_message(dc_res.thread_id, follow_res.message_id);
+      SyncedMessage overflow_msg;
+      overflow_msg.discord_message_id = follow_res.message_id;
+      overflow_msg.thread_id = dc_res.thread_id;
+      overflow_msg.github_comment_id = group_key;
+      overflow_msg.is_starter = false;
+      overflow_msg.content_hash =
+          MarkdownTranslator::content_hash(starter_chunks[i].canonical_fingerprint_input());
+      db_.insert(overflow_msg);
+    }
   }
 
   guard.release();
@@ -1963,7 +2102,7 @@ void SyncCoordinator::handle_mark_command(const dpp::slashcommand_t& event) {
     json msg_payload = {
         {"thread_id", th.thread_id},
         {"forum_channel_id", th.forum_channel_id},
-        {"content", notice},
+        {"components_v2", serialize_component_blocks(text_to_component_blocks(notice))},
     };
     outbox_worker_.enqueue(discord_to_discord_key(th.thread_id), TargetPlatform::Discord,
                            OutboxAction::PostDiscordMessage, msg_payload.dump());
@@ -3059,7 +3198,7 @@ void SyncCoordinator::on_discord_thread_create(const DiscordThreadEvent& event) 
     json notice = {
         {"thread_id", event.thread_id},
         {"forum_channel_id", event.forum_channel_id},
-        {"content", msg},
+        {"components_v2", serialize_component_blocks(text_to_component_blocks(msg))},
     };
     outbox_worker_.enqueue(discord_to_discord_key(event.thread_id), TargetPlatform::Discord,
                            OutboxAction::PostDiscordMessage, notice.dump());
@@ -3729,14 +3868,22 @@ void SyncCoordinator::enqueue_github_to_discord_issue(const IssueOpenedEvent& ev
   const std::string formatted_title =
       format_thread_title(route.guild_id, ev.repo_full_name, ev.entity_type, ev.number, ev.title);
 
-  const std::string translated =
-      MarkdownTranslator::github_to_discord(ev.body, GitHubToDiscordContext{ev.repo_full_name});
   const std::string header = "**" + ev.author + "** opened on GitHub" +
                              (ev.html_url.empty() ? "" : " ([View](" + ev.html_url + "))") +
                              ":\n\n";
   const std::string full_body =
-      header + (translated.empty() ? "*No description provided.*" : translated);
-  const std::string starter_body = MarkdownTranslator::truncate_for_discord(full_body, ev.html_url);
+      header + (ev.body.empty() ? "*No description provided.*" : ev.body);
+  ComponentsV2PackOptions starter_opts;
+  starter_opts.empty_placeholder = "*No description provided.*";
+  const auto starter_chunks = MarkdownTranslator::split_github_to_discord_components(
+      full_body, GitHubToDiscordContext{ev.repo_full_name}, starter_opts);
+
+  json chunks_json = json::array();
+  json hashes_json = json::array();
+  for (const auto& chunk : starter_chunks) {
+    chunks_json.push_back(serialize_component_blocks(chunk.blocks));
+    hashes_json.push_back(MarkdownTranslator::content_hash(chunk.canonical_fingerprint_input()));
+  }
 
   const auto forum_tags = discord_adapter_.get_forum_tags(route.forum_channel_id);
   const auto tag_ids = tag_mapper_.github_labels_to_discord_tags(
@@ -3752,13 +3899,106 @@ void SyncCoordinator::enqueue_github_to_discord_issue(const IssueOpenedEvent& ev
       {"number", ev.number},
       {"entity_type", entity_type_to_string(ev.entity_type)},
       {"title", formatted_title},
-      {"body", starter_body},
+      {"components_v2_chunks", std::move(chunks_json)},
+      {"content_hashes", std::move(hashes_json)},
       {"applied_tags", tag_ids},
-      {"content_hash", MarkdownTranslator::content_hash(starter_body)},
       {"head_sha", ev.head_sha},
   };
   outbox_worker_.enqueue(github_ordering_key(ev.repo_full_name, ev.number, route.forum_channel_id),
                          TargetPlatform::Discord, OutboxAction::CreateThread, payload.dump());
+}
+
+void SyncCoordinator::enqueue_starter_body_edit(const SyncedThread& th,
+                                                const std::string& repo_full_name,
+                                                std::string_view raw_body,
+                                                const std::string& order_key) {
+  auto starter_opt = db_.find_starter_message(th.thread_id);
+  if (!starter_opt.has_value() || starter_opt->author_discord_id != 0) {
+    return;
+  }
+
+  const int64_t group_key = starter_group_key(th.thread_id);
+  auto group_msgs = db_.find_messages_by_github_id(group_key);
+  std::vector<SyncedMessage> starter_msgs;
+  for (const auto& m : group_msgs) {
+    if (m.thread_id == th.thread_id) {
+      starter_msgs.push_back(m);
+    }
+  }
+  if (starter_msgs.empty()) {
+    starter_msgs.push_back(*starter_opt);
+  }
+  std::sort(starter_msgs.begin(), starter_msgs.end(),
+            [](const SyncedMessage& a, const SyncedMessage& b) {
+              return a.discord_message_id < b.discord_message_id;
+            });
+
+  std::vector<std::size_t> existing_anchors;
+  for (std::size_t i = 0; i < starter_msgs.size(); ++i) {
+    if (is_overflow_anchor_hash(starter_msgs[i].content_hash)) {
+      existing_anchors.push_back(i);
+    }
+  }
+
+  ComponentsV2PackOptions opts;
+  opts.empty_placeholder = "*No description provided.*";
+  const auto chosen = MarkdownTranslator::reconcile_components_for_edit(
+      raw_body, starter_msgs.size(), GitHubToDiscordContext{repo_full_name}, opts,
+      existing_anchors, 0);
+
+  const std::size_t shared = std::min(starter_msgs.size(), chosen.size());
+  for (std::size_t i = 0; i < shared; ++i) {
+    const bool keep_anchor = (i > 0) && is_overflow_anchor_hash(starter_msgs[i].content_hash);
+    const std::string new_hash = make_chunk_content_hash(chosen[i], keep_anchor);
+    if (new_hash == starter_msgs[i].content_hash) {
+      continue;
+    }
+    starter_msgs[i].content_hash = new_hash;
+    db_.update(starter_msgs[i]);
+    json payload = {
+        {"thread_id", th.thread_id},
+        {"forum_channel_id", th.forum_channel_id},
+        {"discord_message_id", starter_msgs[i].discord_message_id},
+        {"components_v2", serialize_component_blocks(chosen[i].blocks)},
+    };
+    if (starter_msgs[i].webhook_id.has_value()) {
+      payload["webhook_id"] = *starter_msgs[i].webhook_id;
+    }
+    outbox_worker_.enqueue(order_key, TargetPlatform::Discord, OutboxAction::EditDiscordMessage,
+                           payload.dump());
+  }
+
+  // Delete stale overflow starter messages (never delete chunk 0 itself).
+  for (std::size_t i = std::max<std::size_t>(1, chosen.size()); i < starter_msgs.size(); ++i) {
+    db_.delete_message(starter_msgs[i].discord_message_id);
+    json payload = {
+        {"thread_id", th.thread_id},
+        {"forum_channel_id", th.forum_channel_id},
+        {"discord_message_id", starter_msgs[i].discord_message_id},
+    };
+    if (starter_msgs[i].webhook_id.has_value()) {
+      payload["webhook_id"] = *starter_msgs[i].webhook_id;
+    }
+    outbox_worker_.enqueue(order_key, TargetPlatform::Discord, OutboxAction::DeleteDiscordMessage,
+                           payload.dump());
+  }
+
+  // Post newly added starter overflow chunks (ONLY first new chunk gets native reply arrow).
+  for (std::size_t i = starter_msgs.size(); i < chosen.size(); ++i) {
+    const bool is_new_anchor = (i == starter_msgs.size());
+    json payload = {
+        {"thread_id", th.thread_id},
+        {"forum_channel_id", th.forum_channel_id},
+        {"components_v2", serialize_component_blocks(chosen[i].blocks)},
+        {"github_comment_id", group_key},
+        {"part_index", i},
+        {"is_edit_overflow", is_new_anchor},
+        {"is_starter_overflow", true},
+        {"content_hash", make_chunk_content_hash(chosen[i], is_new_anchor)},
+    };
+    outbox_worker_.enqueue(order_key, TargetPlatform::Discord, OutboxAction::PostDiscordMessage,
+                           payload.dump());
+  }
 }
 
 void SyncCoordinator::handle_issue_opened(const IssueOpenedEvent& ev) {
@@ -3814,30 +4054,9 @@ void SyncCoordinator::handle_issue_edited(const IssueEditedEvent& ev) {
                              payload.dump());
     }
 
-    if (auto starter = db_.find_starter_message(th.thread_id);
-        starter.has_value() && starter->author_discord_id == 0) {
-      const std::string translated =
-          MarkdownTranslator::github_to_discord(ev.body, GitHubToDiscordContext{ev.repo_full_name});
-      const std::string body = MarkdownTranslator::truncate_for_discord(
-          translated.empty() ? "*No description provided.*" : translated);
-      const std::string new_hash = MarkdownTranslator::content_hash(body);
-      if (new_hash != starter->content_hash) {
-        starter->content_hash = new_hash;
-        db_.update(*starter);
-        json payload = {
-            {"thread_id", th.thread_id},
-            {"forum_channel_id", th.forum_channel_id},
-            {"discord_message_id", starter->discord_message_id},
-            {"body", body},
-        };
-        if (starter->webhook_id.has_value()) {
-          payload["webhook_id"] = *starter->webhook_id;
-        }
-        outbox_worker_.enqueue(
-            github_ordering_key(ev.repo_full_name, ev.number, th.forum_channel_id),
-            TargetPlatform::Discord, OutboxAction::EditDiscordMessage, payload.dump());
-      }
-    }
+    enqueue_starter_body_edit(
+        th, ev.repo_full_name, ev.body,
+        github_ordering_key(ev.repo_full_name, ev.number, th.forum_channel_id));
   }
 }
 
@@ -3952,7 +4171,7 @@ void SyncCoordinator::post_github_state_notice(
   json msg_payload = {
       {"thread_id", th.thread_id},
       {"forum_channel_id", th.forum_channel_id},
-      {"content", notice},
+      {"components_v2", serialize_component_blocks(text_to_component_blocks(notice))},
   };
   json thread_payload = {
       {"thread_id", th.thread_id},
@@ -4249,7 +4468,7 @@ void SyncCoordinator::handle_pull_request_synchronized(const PullRequestSynchron
     json msg_payload = {
         {"thread_id", th.thread_id},
         {"forum_channel_id", th.forum_channel_id},
-        {"content", notice},
+        {"components_v2", serialize_component_blocks(text_to_component_blocks(notice))},
     };
     outbox_worker_.enqueue(github_ordering_key(ev.repo_full_name, ev.number, th.forum_channel_id),
                            TargetPlatform::Discord, OutboxAction::PostDiscordMessage,
@@ -4268,7 +4487,7 @@ bool SyncCoordinator::enqueue_github_comment_to_route(const CommentCreatedEvent&
     }
   }
 
-  auto segments = MarkdownTranslator::split_github_to_discord_segments(
+  auto chunks = MarkdownTranslator::split_github_to_discord_components(
       ev.body, GitHubToDiscordContext{ev.repo_full_name});
 
   std::string dup_thread_suffix;
@@ -4286,28 +4505,21 @@ bool SyncCoordinator::enqueue_github_comment_to_route(const CommentCreatedEvent&
     }
   }
 
-  if (!dup_thread_suffix.empty() && !segments.empty()) {
-    auto& last = segments.back();
-    if (last.text.size() + dup_thread_suffix.size() <= 1950) {
-      if (!last.text.empty()) {
-        last.text += dup_thread_suffix;
-      } else {
-        segments.push_back(DiscordMessageSegment{dup_thread_suffix.substr(1), ""});
-      }
-    }
-  }
+  append_dup_thread_suffix(chunks, dup_thread_suffix);
 
-  for (const auto& seg : segments) {
+  for (std::size_t i = 0; i < chunks.size(); ++i) {
+    const auto& chunk = chunks[i];
     json payload = {
         {"repo", ev.repo_full_name},
         {"number", ev.number},
         {"forum_channel_id", route.forum_channel_id},
-        {"content", seg.text},
-        {"image_url", seg.image_url},
+        {"components_v2", serialize_component_blocks(chunk.blocks)},
         {"author", ev.author},
         {"author_avatar_url", ev.author_avatar_url},
         {"github_comment_id", ev.comment_id},
-        {"content_hash", MarkdownTranslator::content_hash(seg.text + "\n" + seg.image_url)},
+        {"part_index", i},
+        {"is_edit_overflow", false},
+        {"content_hash", MarkdownTranslator::content_hash(chunk.canonical_fingerprint_input())},
     };
     outbox_worker_.enqueue(
         github_ordering_key(ev.repo_full_name, ev.number, route.forum_channel_id),
@@ -4341,58 +4553,114 @@ void SyncCoordinator::handle_comment_created(const CommentCreatedEvent& ev) {
 }
 
 void SyncCoordinator::handle_comment_edited(const CommentEditedEvent& ev) {
+  if (ev.comment_id <= 0) {
+    return;
+  }
   auto msgs = db_.find_messages_by_github_id(ev.comment_id);
   if (msgs.empty()) {
     return;
   }
-  std::sort(msgs.begin(), msgs.end(), [](const SyncedMessage& a, const SyncedMessage& b) {
-    return a.discord_message_id < b.discord_message_id;
-  });
 
-  const auto segments = MarkdownTranslator::split_github_to_discord_segments(
-      ev.body, GitHubToDiscordContext{ev.repo_full_name});
-
-  std::unordered_map<uint64_t, std::size_t> per_thread_idx;
+  std::unordered_map<uint64_t, std::vector<SyncedMessage>> by_thread;
   for (auto& msg : msgs) {
-    auto th_opt = db_.find_thread_by_id(msg.thread_id);
-    if (!th_opt.has_value() || !is_thread_route_active(*th_opt) || msg.author_discord_id != 0) {
+    if (msg.author_discord_id != 0) {
       continue;
     }
-    const std::size_t idx = per_thread_idx[msg.thread_id]++;
-    if (idx >= segments.size()) {
+    by_thread[msg.thread_id].push_back(std::move(msg));
+  }
+
+  for (auto& [thread_id, thread_msgs] : by_thread) {
+    auto th_opt = db_.find_thread_by_id(thread_id);
+    if (!th_opt.has_value() || !is_thread_route_active(*th_opt)) {
       continue;
     }
-    const auto& seg = segments[idx];
-    const std::string combined = seg.text + "\n" + seg.image_url;
-    const std::string new_hash = MarkdownTranslator::content_hash(combined);
-    if (new_hash == msg.content_hash) {
-      continue;
+    std::sort(thread_msgs.begin(), thread_msgs.end(),
+              [](const SyncedMessage& a, const SyncedMessage& b) {
+                return a.discord_message_id < b.discord_message_id;
+              });
+
+    std::vector<std::size_t> existing_anchors;
+    for (std::size_t i = 1; i < thread_msgs.size(); ++i) {
+      if (is_overflow_anchor_hash(thread_msgs[i].content_hash)) {
+        existing_anchors.push_back(i);
+      }
     }
 
-    msg.content_hash = new_hash;
-    db_.update(msg);
+    const bool uses_webhook = thread_msgs.front().webhook_id.has_value();
+    const std::size_t reserve = uses_webhook ? kWebhookJumpLinkReserveBytes : 0;
+    const auto chosen = MarkdownTranslator::reconcile_components_for_edit(
+        ev.body, thread_msgs.size(), GitHubToDiscordContext{ev.repo_full_name},
+        ComponentsV2PackOptions{}, existing_anchors, reserve);
+    const std::string order_key =
+        github_ordering_key(ev.repo_full_name, ev.number, th_opt->forum_channel_id);
 
-    std::string fallback_body = seg.text;
-    if (!seg.image_url.empty()) {
-      if (!fallback_body.empty()) fallback_body += "\n";
-      fallback_body += seg.image_url;
+    const std::size_t shared = std::min(thread_msgs.size(), chosen.size());
+    for (std::size_t i = 0; i < shared; ++i) {
+      const bool keep_anchor = (i > 0) && is_overflow_anchor_hash(thread_msgs[i].content_hash);
+      const std::string new_hash = make_chunk_content_hash(chosen[i], keep_anchor);
+      if (new_hash == thread_msgs[i].content_hash) {
+        continue;
+      }
+      thread_msgs[i].content_hash = new_hash;
+      db_.update(thread_msgs[i]);
+
+      auto blocks = chosen[i].blocks;
+      if (thread_msgs[i].webhook_id.has_value()) {
+        if (keep_anchor) {
+          prepend_jump_link(blocks, th_opt->guild_id, thread_id,
+                            thread_msgs[i - 1].discord_message_id, i);
+        }
+      } else {
+        prepend_author_prefix(blocks, ev.author);
+      }
+
+      json payload = {
+          {"thread_id", thread_id},
+          {"forum_channel_id", th_opt->forum_channel_id},
+          {"discord_message_id", thread_msgs[i].discord_message_id},
+          {"components_v2", serialize_component_blocks(blocks)},
+      };
+      if (thread_msgs[i].webhook_id.has_value()) {
+        payload["webhook_id"] = *thread_msgs[i].webhook_id;
+      }
+      outbox_worker_.enqueue(order_key, TargetPlatform::Discord, OutboxAction::EditDiscordMessage,
+                             payload.dump());
     }
 
-    json payload = {
-        {"thread_id", msg.thread_id},
-        {"forum_channel_id", th_opt->forum_channel_id},
-        {"discord_message_id", msg.discord_message_id},
-        {"body", msg.webhook_id.has_value()
-                     ? seg.text
-                     : ("**" + ev.author + "** on GitHub:\n" + fallback_body)},
-        {"image_url", seg.image_url},
-    };
-    if (msg.webhook_id.has_value()) {
-      payload["webhook_id"] = *msg.webhook_id;
+    // Delete stale extra chunks when shrinking cleanly preserves tail headroom.
+    for (std::size_t i = chosen.size(); i < thread_msgs.size(); ++i) {
+      db_.delete_message(thread_msgs[i].discord_message_id);
+      json payload = {
+          {"thread_id", thread_id},
+          {"forum_channel_id", th_opt->forum_channel_id},
+          {"discord_message_id", thread_msgs[i].discord_message_id},
+      };
+      if (thread_msgs[i].webhook_id.has_value()) {
+        payload["webhook_id"] = *thread_msgs[i].webhook_id;
+      }
+      outbox_worker_.enqueue(order_key, TargetPlatform::Discord, OutboxAction::DeleteDiscordMessage,
+                             payload.dump());
     }
-    outbox_worker_.enqueue(
-        github_ordering_key(ev.repo_full_name, ev.number, th_opt->forum_channel_id),
-        TargetPlatform::Discord, OutboxAction::EditDiscordMessage, payload.dump());
+
+    // Post newly added overflow chunks. ONLY the first newly added chunk (i == thread_msgs.size())
+    // gets a jump link (webhook) or native reply arrow (bot fallback) to chunk existing_count - 1.
+    // Its ":ovf" hash suffix persists so future edits preserve its link/reply until deleted.
+    for (std::size_t i = thread_msgs.size(); i < chosen.size(); ++i) {
+      const bool is_new_anchor = (i == thread_msgs.size());
+      json payload = {
+          {"thread_id", thread_id},
+          {"forum_channel_id", th_opt->forum_channel_id},
+          {"components_v2", serialize_component_blocks(chosen[i].blocks)},
+          {"author", ev.author},
+          {"author_avatar_url", thread_msgs.front().author_avatar_url},
+          {"github_comment_id", ev.comment_id},
+          {"part_index", i},
+          {"is_edit_overflow", is_new_anchor},
+          {"content_hash", make_chunk_content_hash(chosen[i], is_new_anchor)},
+      };
+      outbox_worker_.enqueue(order_key, TargetPlatform::Discord, OutboxAction::PostDiscordMessage,
+                             payload.dump());
+    }
   }
 }
 
@@ -4829,14 +5097,29 @@ JobExecutionResult SyncCoordinator::run_create_thread(const OutboxJob& job) {
   const int number = p.value("number", 0);
   const EntityType entity_type = entity_type_from_string(p.value("entity_type", "issue"));
   const std::string title = p.value("title", "");
-  const std::string body = p.value("body", "");
   const std::vector<uint64_t> tags = p.value("applied_tags", std::vector<uint64_t>{});
 
   if (db_.find_thread_by_issue(repo, number, forum_id).has_value()) {
     return JobExecutionResult::ok();
   }
 
-  auto res = discord_adapter_.create_forum_thread(forum_id, title, body, tags);
+  std::vector<std::vector<DiscordComponentBlock>> starter_chunks;
+  std::vector<std::string> content_hashes;
+  if (p.contains("components_v2_chunks") && p["components_v2_chunks"].is_array()) {
+    for (const auto& c : p["components_v2_chunks"]) {
+      starter_chunks.push_back(deserialize_component_blocks(c));
+    }
+  }
+  if (p.contains("content_hashes") && p["content_hashes"].is_array()) {
+    for (const auto& h : p["content_hashes"]) {
+      content_hashes.push_back(h.is_string() ? h.get<std::string>() : "");
+    }
+  }
+  if (starter_chunks.empty()) {
+    starter_chunks.push_back(text_to_component_blocks("*No description provided.*"));
+  }
+
+  auto res = discord_adapter_.create_forum_thread(forum_id, title, starter_chunks.front(), tags);
   if (!res.ok) {
     return res.retryable ? JobExecutionResult::retry(res.error_message, res.retry_after_seconds)
                          : JobExecutionResult::permanent_error(res.error_message);
@@ -4857,13 +5140,30 @@ JobExecutionResult SyncCoordinator::run_create_thread(const OutboxJob& job) {
   th.head_sha = p.value("head_sha", "");
   db_.insert(th);
 
+  const int64_t group_key = starter_group_key(res.thread_id);
   if (res.starter_message_id != 0) {
     SyncedMessage starter;
     starter.discord_message_id = res.starter_message_id;
     starter.thread_id = res.thread_id;
+    starter.github_comment_id = group_key;
     starter.is_starter = true;
-    starter.content_hash = p.value("content_hash", "");
+    starter.content_hash = !content_hashes.empty() ? content_hashes[0] : "";
     db_.insert(starter);
+  }
+
+  // Post initial starter overflow chunks back-to-back with no reply arrow.
+  for (std::size_t i = 1; i < starter_chunks.size(); ++i) {
+    auto follow_res = discord_adapter_.post_components_message(res.thread_id, starter_chunks[i]);
+    if (follow_res.ok && follow_res.message_id != 0) {
+      db_.update_thread_last_message(res.thread_id, follow_res.message_id);
+      SyncedMessage overflow_msg;
+      overflow_msg.discord_message_id = follow_res.message_id;
+      overflow_msg.thread_id = res.thread_id;
+      overflow_msg.github_comment_id = group_key;
+      overflow_msg.is_starter = false;
+      overflow_msg.content_hash = (i < content_hashes.size()) ? content_hashes[i] : "";
+      db_.insert(overflow_msg);
+    }
   }
   return JobExecutionResult::ok();
 }
@@ -4884,24 +5184,58 @@ JobExecutionResult SyncCoordinator::run_post_discord_message(const OutboxJob& jo
     thread_id = th->thread_id;
   }
 
-  const std::string content = p.value("content", "");
-  const std::string image_url = p.value("image_url", "");
+  const auto base_blocks = p.contains("components_v2")
+                               ? deserialize_component_blocks(p["components_v2"])
+                               : text_to_component_blocks("");
   const std::string author = p.value("author", "");
   const std::string avatar_url = p.value("author_avatar_url", "");
+  const bool is_starter_overflow = p.value("is_starter_overflow", false);
+  const bool is_edit_overflow = p.value("is_edit_overflow", false);
+  const std::size_t part_index = p.value<std::size_t>("part_index", 0);
+
+  uint64_t prev_msg_id = 0;
+  uint64_t guild_id = p.value<uint64_t>("guild_id", 0);
+  if (is_edit_overflow && part_index > 0 && p.contains("github_comment_id")) {
+    const int64_t group_id = p["github_comment_id"].get<int64_t>();
+    auto group_msgs = db_.find_messages_by_github_id(group_id);
+    std::vector<SyncedMessage> thread_msgs;
+    for (const auto& m : group_msgs) {
+      if (m.thread_id == thread_id) {
+        thread_msgs.push_back(m);
+      }
+    }
+    std::sort(thread_msgs.begin(), thread_msgs.end(),
+              [](const SyncedMessage& a, const SyncedMessage& b) {
+                return a.discord_message_id < b.discord_message_id;
+              });
+    if (!thread_msgs.empty()) {
+      const std::size_t target_idx = std::min(part_index - 1, thread_msgs.size() - 1);
+      prev_msg_id = thread_msgs[target_idx].discord_message_id;
+    }
+    if (guild_id == 0) {
+      if (auto th_opt = db_.find_thread_by_id(thread_id)) {
+        guild_id = th_opt->guild_id;
+      }
+    }
+  }
 
   DiscordMessageResult res;
   std::optional<uint64_t> used_webhook_id;
 
   auto attempt_webhook_post = [&]() {
-    if (!author.empty() && forum_id != 0) {
+    if (!is_starter_overflow && !author.empty() && forum_id != 0) {
       if (auto wh = discord_adapter_.get_or_create_forum_webhook(forum_id, db_)) {
-        res = discord_adapter_.execute_webhook_in_thread(*wh, thread_id, content, author,
-                                                         avatar_url, image_url);
+        auto wh_blocks = base_blocks;
+        if (is_edit_overflow && prev_msg_id != 0 && guild_id != 0) {
+          prepend_jump_link(wh_blocks, guild_id, thread_id, prev_msg_id, part_index);
+        }
+        res = discord_adapter_.execute_webhook_components_in_thread(*wh, thread_id, wh_blocks,
+                                                                    author, avatar_url);
         if (res.webhook_missing) {
           db_.delete_forum_webhook(forum_id);
           if (auto recreated = discord_adapter_.get_or_create_forum_webhook(forum_id, db_)) {
-            res = discord_adapter_.execute_webhook_in_thread(*recreated, thread_id, content, author,
-                                                             avatar_url, image_url);
+            res = discord_adapter_.execute_webhook_components_in_thread(
+                *recreated, thread_id, wh_blocks, author, avatar_url);
             if (res.ok) {
               used_webhook_id = recreated->webhook_id;
             }
@@ -4914,22 +5248,23 @@ JobExecutionResult SyncCoordinator::run_post_discord_message(const OutboxJob& jo
   };
 
   auto attempt_fallback_post = [&]() {
-    std::string fallback_body = content;
-    if (!image_url.empty()) {
-      if (!fallback_body.empty()) fallback_body += "\n";
-      fallback_body += image_url;
+    auto bot_blocks = base_blocks;
+    if (!is_starter_overflow && !author.empty()) {
+      prepend_author_prefix(bot_blocks, author);
     }
-    const std::string fallback_content =
-        author.empty() ? fallback_body : ("**" + author + "** on GitHub:\n" + fallback_body);
-    res = discord_adapter_.post_message(thread_id, fallback_content);
+    std::optional<uint64_t> reply_to;
+    if (is_edit_overflow && prev_msg_id != 0) {
+      reply_to = prev_msg_id;
+    }
+    res = discord_adapter_.post_components_message(thread_id, bot_blocks, reply_to);
   };
 
   attempt_webhook_post();
   if (!res.ok && res.thread_archived && thread_id != 0) {
     const auto th_opt = db_.find_thread_by_id(thread_id);
-    const uint64_t guild_id = th_opt ? th_opt->guild_id : 0;
+    const uint64_t th_guild_id = th_opt ? th_opt->guild_id : 0;
     suppress_unarchive_sync(thread_id);
-    auto unarch = discord_adapter_.edit_thread(thread_id, guild_id, std::nullopt, false,
+    auto unarch = discord_adapter_.edit_thread(thread_id, th_guild_id, std::nullopt, false,
                                                std::nullopt, std::nullopt);
     if (unarch.ok) {
       attempt_webhook_post();
@@ -4937,7 +5272,7 @@ JobExecutionResult SyncCoordinator::run_post_discord_message(const OutboxJob& jo
         attempt_fallback_post();
       }
       if (th_opt && th_opt->state == IssueState::Closed) {
-        discord_adapter_.edit_thread(thread_id, guild_id, std::nullopt, true, std::nullopt,
+        discord_adapter_.edit_thread(thread_id, th_guild_id, std::nullopt, true, std::nullopt,
                                      std::nullopt);
       }
     }
@@ -4945,14 +5280,14 @@ JobExecutionResult SyncCoordinator::run_post_discord_message(const OutboxJob& jo
     attempt_fallback_post();
     if (!res.ok && res.thread_archived && thread_id != 0) {
       const auto th_opt = db_.find_thread_by_id(thread_id);
-      const uint64_t guild_id = th_opt ? th_opt->guild_id : 0;
+      const uint64_t th_guild_id = th_opt ? th_opt->guild_id : 0;
       suppress_unarchive_sync(thread_id);
-      auto unarch = discord_adapter_.edit_thread(thread_id, guild_id, std::nullopt, false,
+      auto unarch = discord_adapter_.edit_thread(thread_id, th_guild_id, std::nullopt, false,
                                                  std::nullopt, std::nullopt);
       if (unarch.ok) {
         attempt_fallback_post();
         if (th_opt && th_opt->state == IssueState::Closed) {
-          discord_adapter_.edit_thread(thread_id, guild_id, std::nullopt, true, std::nullopt,
+          discord_adapter_.edit_thread(thread_id, th_guild_id, std::nullopt, true, std::nullopt,
                                        std::nullopt);
         }
       }
@@ -4988,20 +5323,20 @@ JobExecutionResult SyncCoordinator::run_edit_discord_message(const OutboxJob& jo
   const uint64_t thread_id = p.value<uint64_t>("thread_id", 0);
   const uint64_t forum_id = p.value<uint64_t>("forum_channel_id", 0);
   const uint64_t message_id = p.value<uint64_t>("discord_message_id", 0);
-  const std::string body = p.value("body", "");
-  const std::string image_url = p.value("image_url", "");
+  const auto blocks = p.contains("components_v2") ? deserialize_component_blocks(p["components_v2"])
+                                                  : text_to_component_blocks("");
 
   auto attempt_edit = [&]() -> DiscordSimpleResult {
     if (p.contains("webhook_id") && forum_id != 0) {
       if (auto wh = db_.find_forum_webhook(forum_id)) {
-        return discord_adapter_.edit_webhook_message_in_thread(*wh, thread_id, message_id, body,
-                                                               image_url);
+        return discord_adapter_.edit_webhook_components_in_thread(*wh, thread_id, message_id,
+                                                                  blocks);
       }
       DiscordSimpleResult missing;
       missing.error_message = "Forum webhook missing for webhook message edit";
       return missing;
     }
-    return discord_adapter_.edit_message(thread_id, message_id, body);
+    return discord_adapter_.edit_components_message(thread_id, message_id, blocks);
   };
 
   DiscordSimpleResult res = attempt_edit();
@@ -5591,30 +5926,9 @@ void SyncCoordinator::reconcile_route_from_github(const ReconcileRouteRequest& r
     const std::string formatted_title = format_thread_title(
         th.guild_id, req.repo_full_name, gh_item->entity_type, th.number, gh_item->title);
 
-    if (auto starter = db_.find_starter_message(th.thread_id);
-        starter.has_value() && starter->author_discord_id == 0) {
-      const std::string translated = MarkdownTranslator::github_to_discord(
-          gh_item->body, GitHubToDiscordContext{req.repo_full_name});
-      const std::string body = MarkdownTranslator::truncate_for_discord(
-          translated.empty() ? "*No description provided.*" : translated);
-      const std::string new_hash = MarkdownTranslator::content_hash(body);
-      if (new_hash != starter->content_hash) {
-        starter->content_hash = new_hash;
-        db_.update(*starter);
-        json payload = {
-            {"thread_id", th.thread_id},
-            {"forum_channel_id", th.forum_channel_id},
-            {"discord_message_id", starter->discord_message_id},
-            {"body", body},
-        };
-        if (starter->webhook_id.has_value()) {
-          payload["webhook_id"] = *starter->webhook_id;
-        }
-        outbox_worker_.enqueue(
-            github_ordering_key(req.repo_full_name, th.number, th.forum_channel_id),
-            TargetPlatform::Discord, OutboxAction::EditDiscordMessage, payload.dump());
-      }
-    }
+    enqueue_starter_body_edit(
+        th, req.repo_full_name, gh_item->body,
+        github_ordering_key(req.repo_full_name, th.number, th.forum_channel_id));
 
     const auto comments =
         github_client_.list_issue_comments(req.repo_full_name, th.number, mode, inst_id);

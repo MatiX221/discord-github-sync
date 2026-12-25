@@ -154,6 +154,8 @@ private:
   std::string translate_discord_message_with_reply(const DiscordMessageEvent& event);
 
   void enqueue_github_to_discord_issue(const IssueOpenedEvent& ev, const ChannelRoute& route);
+  void enqueue_starter_body_edit(const SyncedThread& th, const std::string& repo_full_name,
+                                 std::string_view raw_body, const std::string& order_key);
   bool enqueue_github_comment_to_route(const CommentCreatedEvent& ev, const ChannelRoute& route);
   std::vector<uint64_t> compute_lifecycle_tags(uint64_t forum_channel_id,
                                                const std::vector<uint64_t>& existing_tag_ids,

@@ -467,7 +467,404 @@ FenceState update_fence_state(FenceState state, std::string_view chunk) {
   return state;
 }
 
+std::size_t walk_back_utf8(std::string_view s, std::size_t idx) {
+  if (idx >= s.size()) {
+    return s.size();
+  }
+  while (idx > 0 && (static_cast<unsigned char>(s[idx]) & 0xC0) == 0x80) {
+    --idx;
+  }
+  return idx;
+}
+
+std::size_t advance_one_utf8_char(std::string_view s, std::size_t pos) {
+  if (pos >= s.size()) {
+    return s.size();
+  }
+  std::size_t next = pos + 1;
+  while (next < s.size() && (static_cast<unsigned char>(s[next]) & 0xC0) == 0x80) {
+    ++next;
+  }
+  return next;
+}
+
+// 5-tier split boundary finder (caller handles tier 1 block / whole-fence boundaries):
+// Tier 2: newline ('\n')
+// Tier 3: sentence end ('.', '!', '?' followed by whitespace or '\n')
+// Tier 4: whitespace (' ', '\t')
+// Tier 5: UTF-8-safe mid-word hard cut (last resort)
+std::size_t find_best_cut_offset(std::string_view text, std::size_t pos, std::size_t available,
+                                 bool prefer_upper_half) {
+  if (pos + available >= text.size()) {
+    return text.size();
+  }
+  std::size_t hard_limit = walk_back_utf8(text, pos + available);
+  if (hard_limit <= pos) {
+    return advance_one_utf8_char(text, pos);
+  }
+
+  auto search_range = [&](std::size_t floor) -> std::optional<std::size_t> {
+    if (floor <= pos) {
+      floor = pos + 1;
+    }
+    if (floor > hard_limit) {
+      return std::nullopt;
+    }
+
+    // Tier 2: newline
+    for (std::size_t i = hard_limit; i > floor - 1; --i) {
+      if (text[i - 1] == '\n') {
+        return i;
+      }
+      if (i == floor) break;
+    }
+
+    // Tier 3: sentence end ('.', '!', '?' followed by space/tab/newline)
+    for (std::size_t i = hard_limit; i > floor; --i) {
+      const char prev = text[i - 1];
+      const char cur = (i < text.size()) ? text[i] : '\n';
+      if ((prev == '.' || prev == '!' || prev == '?') &&
+          (cur == ' ' || cur == '\t' || cur == '\n' || cur == '\r')) {
+        std::size_t cut = i;
+        if (cut < hard_limit && (text[cut] == ' ' || text[cut] == '\t')) {
+          ++cut;
+        }
+        if (cut > pos && cut <= hard_limit) {
+          return cut;
+        }
+      }
+    }
+
+    // Tier 4: whitespace
+    for (std::size_t i = hard_limit; i > floor - 1; --i) {
+      if (text[i - 1] == ' ' || text[i - 1] == '\t') {
+        return i;
+      }
+      if (i == floor) break;
+    }
+
+    return std::nullopt;
+  };
+
+  if (prefer_upper_half) {
+    if (auto cut = search_range(pos + available / 2)) {
+      return *cut;
+    }
+  }
+  if (auto cut = search_range(pos + available / 4)) {
+    return *cut;
+  }
+
+  // Tier 5: UTF-8-safe hard cut
+  return hard_limit;
+}
+
+std::string take_next_markdown_chunk(std::string_view text, std::size_t& pos, std::size_t max_len,
+                                     FenceState& state, bool prefer_upper_half) {
+  std::string prefix;
+  if (state.in_fence) {
+    prefix = "```" + state.lang + "\n";
+  }
+
+  const std::size_t reserve_tail = 4;  // "\n```" if fence stays open
+  if (max_len <= prefix.size() + reserve_tail) {
+    // Minimal forward progress fallback (should not happen under normal budgets)
+    const std::size_t next = advance_one_utf8_char(text, pos);
+    std::string_view slice = text.substr(pos, next - pos);
+    state = update_fence_state(state, slice);
+    pos = next;
+    std::string chunk = prefix + std::string(slice);
+    if (state.in_fence) {
+      if (!chunk.empty() && chunk.back() != '\n') chunk.push_back('\n');
+      chunk += "```";
+    }
+    return chunk;
+  }
+
+  const std::size_t available = max_len - prefix.size() - reserve_tail;
+  if (pos + available >= text.size()) {
+    std::string chunk = prefix + std::string(text.substr(pos));
+    state = update_fence_state(state, text.substr(pos));
+    pos = text.size();
+    return chunk;
+  }
+
+  const std::size_t cut = find_best_cut_offset(text, pos, available, prefer_upper_half);
+  std::string_view slice = text.substr(pos, cut - pos);
+  state = update_fence_state(state, slice);
+
+  std::string chunk = prefix + std::string(slice);
+  if (state.in_fence) {
+    if (!chunk.empty() && chunk.back() != '\n') {
+      chunk.push_back('\n');
+    }
+    chunk += "```";
+  }
+  pos = cut;
+  return chunk;
+}
+
+enum class TypedBlockKind {
+  Text,
+  CodeFence,
+  Image,
+};
+
+struct TypedBlock {
+  TypedBlockKind kind = TypedBlockKind::Text;
+  std::string value;
+};
+
+std::vector<TypedBlock> parse_github_typed_blocks(std::string_view markdown,
+                                                  const GitHubToDiscordContext& ctx) {
+  std::vector<TypedBlock> blocks;
+  std::string text_acc;
+
+  auto flush_text = [&]() {
+    std::string trimmed = trim_whitespace(text_acc);
+    text_acc.clear();
+    if (!trimmed.empty()) {
+      if (!blocks.empty() && blocks.back().kind == TypedBlockKind::Text) {
+        blocks.back().value += "\n" + trimmed;
+      } else {
+        blocks.push_back(TypedBlock{TypedBlockKind::Text, std::move(trimmed)});
+      }
+    }
+  };
+
+  for (const auto& seg : tokenize_code_segments(markdown)) {
+    if (seg.is_code) {
+      if (starts_with(seg.text, "```") && seg.text.find('\n') != std::string::npos) {
+        flush_text();
+        std::string fence = seg.text;
+        while (!fence.empty() && fence.back() == '\n') {
+          fence.pop_back();
+        }
+        blocks.push_back(TypedBlock{TypedBlockKind::CodeFence, std::move(fence)});
+      } else {
+        text_acc += seg.text;
+      }
+      continue;
+    }
+
+    std::string prose_buf;
+    for (std::size_t i = 0; i < seg.text.size();) {
+      if (auto img = match_github_image_at(std::string_view(seg.text).substr(i), ctx)) {
+        if (!prose_buf.empty()) {
+          text_acc += translate_github_prose(prose_buf, ctx, false);
+          prose_buf.clear();
+        }
+        flush_text();
+        blocks.push_back(TypedBlock{TypedBlockKind::Image, std::move(img->url)});
+        i += img->length;
+        continue;
+      }
+      prose_buf.push_back(seg.text[i]);
+      ++i;
+    }
+    if (!prose_buf.empty()) {
+      text_acc += translate_github_prose(prose_buf, ctx, false);
+    }
+  }
+  flush_text();
+  return blocks;
+}
+
+void append_text_block(DiscordComponentMessage& msg, std::string_view text) {
+  if (text.empty()) {
+    return;
+  }
+  if (!msg.blocks.empty() && !msg.blocks.back().is_media_gallery) {
+    if (!msg.blocks.back().text.empty() && msg.blocks.back().text.back() != '\n') {
+      msg.blocks.back().text.push_back('\n');
+    }
+    msg.blocks.back().text.append(text);
+  } else {
+    msg.blocks.push_back(DiscordComponentBlock{false, std::string(text), {}});
+  }
+}
+
+void append_image_block(DiscordComponentMessage& msg, const std::string& url,
+                        std::size_t max_gallery_items) {
+  if (!msg.blocks.empty() && msg.blocks.back().is_media_gallery &&
+      msg.blocks.back().image_urls.size() < max_gallery_items) {
+    msg.blocks.back().image_urls.push_back(url);
+  } else {
+    msg.blocks.push_back(DiscordComponentBlock{true, "", {url}});
+  }
+}
+
+std::vector<TypedBlock> message_to_typed_blocks(const DiscordComponentMessage& msg) {
+  std::vector<TypedBlock> out;
+  for (const auto& b : msg.blocks) {
+    if (b.is_media_gallery) {
+      for (const auto& url : b.image_urls) {
+        out.push_back(TypedBlock{TypedBlockKind::Image, url});
+      }
+    } else if (!b.text.empty()) {
+      out.push_back(TypedBlock{TypedBlockKind::Text, b.text});
+    }
+  }
+  return out;
+}
+
+void trim_trailing_newlines(DiscordComponentMessage& msg) {
+  for (auto& b : msg.blocks) {
+    if (!b.is_media_gallery) {
+      while (!b.text.empty() && (b.text.back() == '\n' || b.text.back() == '\r')) {
+        b.text.pop_back();
+      }
+    }
+  }
+  msg.blocks.erase(
+      std::remove_if(msg.blocks.begin(), msg.blocks.end(),
+                     [](const DiscordComponentBlock& b) {
+                       return b.is_media_gallery ? b.image_urls.empty() : b.text.empty();
+                     }),
+      msg.blocks.end());
+}
+
+void trim_leading_newlines(std::string& s) {
+  std::size_t start = 0;
+  while (start < s.size() && (s[start] == '\n' || s[start] == '\r')) {
+    ++start;
+  }
+  if (start > 0) {
+    s.erase(0, start);
+  }
+}
+
+std::pair<DiscordComponentMessage, DiscordComponentMessage> split_message_with_target(
+    const DiscordComponentMessage& msg, std::size_t target_first_chars,
+    std::size_t target_first_comps, std::size_t max_chars, std::size_t max_comps,
+    std::size_t max_gallery_items) {
+  DiscordComponentMessage first;
+  DiscordComponentMessage second;
+  const auto items = message_to_typed_blocks(msg);
+
+  bool moved_to_second = false;
+  for (const auto& item : items) {
+    if (moved_to_second) {
+      if (item.kind == TypedBlockKind::Image) {
+        append_image_block(second, item.value, max_gallery_items);
+      } else {
+        append_text_block(second, item.value);
+      }
+      continue;
+    }
+
+    if (item.kind == TypedBlockKind::Image) {
+      const bool merges = !first.blocks.empty() && first.blocks.back().is_media_gallery &&
+                          first.blocks.back().image_urls.size() < max_gallery_items;
+      const std::size_t next_comps = first.blocks.size() + (merges ? 0 : 1);
+      if (!first.blocks.empty() && next_comps > target_first_comps) {
+        moved_to_second = true;
+        append_image_block(second, item.value, max_gallery_items);
+      } else {
+        append_image_block(first, item.value, max_gallery_items);
+      }
+      continue;
+    }
+
+    // Text or CodeFence
+    const bool merges = !first.blocks.empty() && !first.blocks.back().is_media_gallery;
+    const std::size_t sep = (merges && !first.blocks.back().text.empty() &&
+                             first.blocks.back().text.back() != '\n')
+                                ? 1
+                                : 0;
+    const std::size_t used_chars = first.total_text_chars() + sep;
+    const std::size_t next_comps = first.blocks.size() + (merges ? 0 : 1);
+
+    if (used_chars + item.value.size() <= target_first_chars && next_comps <= target_first_comps) {
+      append_text_block(first, item.value);
+      continue;
+    }
+
+    // If this block fits in the remaining hard limit? We only want to stay under target_first_chars
+    // unless putting it in second would violate max_chars/max_comps.
+    if (!first.blocks.empty() && item.value.size() <= max_chars &&
+        used_chars >= target_first_chars) {
+      moved_to_second = true;
+      append_text_block(second, item.value);
+      continue;
+    }
+
+    if (next_comps > target_first_comps && !first.blocks.empty()) {
+      moved_to_second = true;
+      append_text_block(second, item.value);
+      continue;
+    }
+
+    const std::size_t room =
+        (target_first_chars > used_chars) ? (target_first_chars - used_chars) : 0;
+    if (room < 16 && !first.blocks.empty()) {
+      moved_to_second = true;
+      append_text_block(second, item.value);
+      continue;
+    }
+
+    FenceState state;
+    std::size_t pos = 0;
+    std::string head = take_next_markdown_chunk(item.value, pos, room, state, true);
+    if (!head.empty()) {
+      append_text_block(first, head);
+    }
+    moved_to_second = true;
+    if (pos < item.value.size()) {
+      std::string tail;
+      if (state.in_fence) {
+        tail = "```" + state.lang + "\n";
+      }
+      tail.append(item.value.substr(pos));
+      if (!state.in_fence) {
+        trim_leading_newlines(tail);
+      }
+      append_text_block(second, tail);
+    }
+  }
+
+  trim_trailing_newlines(first);
+  trim_trailing_newlines(second);
+  // Suppress unused warnings if caller already bounded sizes
+  (void)max_comps;
+  return {std::move(first), std::move(second)};
+}
+
 }  // namespace
+
+std::string DiscordComponentMessage::canonical_fingerprint_input() const {
+  std::string out;
+  for (const auto& b : blocks) {
+    if (b.is_media_gallery) {
+      for (const auto& url : b.image_urls) {
+        out += "I:";
+        out += url;
+        out.push_back('\n');
+      }
+    } else {
+      out += "T:";
+      out += b.text;
+      out.push_back('\n');
+    }
+  }
+  return out;
+}
+
+std::string DiscordComponentMessage::flatten_to_plain_text() const {
+  std::string out;
+  for (const auto& b : blocks) {
+    if (b.is_media_gallery) {
+      for (const auto& url : b.image_urls) {
+        if (!out.empty()) out.push_back('\n');
+        out += url;
+      }
+    } else if (!b.text.empty()) {
+      if (!out.empty()) out.push_back('\n');
+      out += b.text;
+    }
+  }
+  return out;
+}
 
 std::string MarkdownTranslator::discord_to_github(std::string_view markdown,
                                                   const DiscordToGitHubContext& ctx) {
@@ -588,6 +985,252 @@ std::vector<DiscordMessageSegment> MarkdownTranslator::split_github_to_discord_s
   }
 
   return result;
+}
+
+std::vector<DiscordComponentMessage> MarkdownTranslator::split_github_to_discord_components(
+    std::string_view markdown, const GitHubToDiscordContext& ctx,
+    const ComponentsV2PackOptions& opts) {
+  const std::size_t base_max_chars = (opts.max_chars >= 64) ? opts.max_chars : 64;
+  const std::size_t base_max_comps = (opts.max_components >= 1) ? opts.max_components : 1;
+  const std::size_t max_gallery = (opts.max_gallery_items >= 1) ? opts.max_gallery_items : 1;
+
+  auto has_overflow_reserve = [&](std::size_t idx) -> bool {
+    return opts.overflow_prefix_reserve_bytes > 0 &&
+           std::find(opts.overflow_reserve_indices.begin(), opts.overflow_reserve_indices.end(),
+                     idx) != opts.overflow_reserve_indices.end();
+  };
+  auto char_cap_for = [&](std::size_t idx) -> std::size_t {
+    std::size_t cap = base_max_chars;
+    if (has_overflow_reserve(idx) && cap > opts.overflow_prefix_reserve_bytes + 64) {
+      cap -= opts.overflow_prefix_reserve_bytes;
+    }
+    return cap;
+  };
+  auto comp_cap_for = [&](std::size_t idx) -> std::size_t {
+    std::size_t cap = base_max_comps;
+    if (has_overflow_reserve(idx) && cap > 2) {
+      // Reserve 1 component slot in case this edit-overflow chunk starts with a Media Gallery.
+      cap -= 1;
+    }
+    return cap;
+  };
+
+  const auto typed = parse_github_typed_blocks(markdown, ctx);
+  if (typed.empty()) {
+    return {DiscordComponentMessage{{DiscordComponentBlock{false, opts.empty_placeholder, {}}}}};
+  }
+
+  std::vector<DiscordComponentMessage> messages;
+  DiscordComponentMessage current;
+  constexpr std::size_t kMinTextSplitChunk = 64;
+
+  auto flush_current = [&]() {
+    trim_trailing_newlines(current);
+    if (!current.blocks.empty()) {
+      messages.push_back(std::move(current));
+      current = DiscordComponentMessage{};
+    }
+  };
+
+  for (const auto& block : typed) {
+    if (block.kind == TypedBlockKind::Image) {
+      const std::size_t comp_cap = comp_cap_for(messages.size());
+      const bool merges = !current.blocks.empty() && current.blocks.back().is_media_gallery &&
+                          current.blocks.back().image_urls.size() < max_gallery;
+      if (!merges && current.blocks.size() >= comp_cap) {
+        flush_current();
+      }
+      append_image_block(current, block.value, max_gallery);
+      continue;
+    }
+
+    // Text or CodeFence
+    if (block.kind == TypedBlockKind::CodeFence) {
+      const std::size_t cur_char_cap = char_cap_for(messages.size());
+      const std::size_t cur_comp_cap = comp_cap_for(messages.size());
+      const bool merges = !current.blocks.empty() && !current.blocks.back().is_media_gallery;
+      const std::size_t sep = (merges && !current.blocks.back().text.empty() &&
+                               current.blocks.back().text.back() != '\n')
+                                  ? 1
+                                  : 0;
+      const std::size_t used = current.total_text_chars() + sep;
+      const std::size_t needed_comps = current.blocks.size() + (merges ? 0 : 1);
+
+      if (used + block.value.size() <= cur_char_cap && needed_comps <= cur_comp_cap) {
+        append_text_block(current, block.value);
+        continue;
+      }
+
+      // Tier 1: Keep a whole fenced code block intact when it fits in a fresh message.
+      const std::size_t next_char_cap = char_cap_for(messages.size() + (current.blocks.empty() ? 0 : 1));
+      if (!current.blocks.empty() && block.value.size() <= next_char_cap) {
+        flush_current();
+        append_text_block(current, block.value);
+        continue;
+      }
+      // Oversized single fenced code block (> next_char_cap): fall through to chunk splitter.
+    }
+
+    FenceState state;
+    std::size_t pos = 0;
+    const std::string_view text = block.value;
+    while (pos < text.size()) {
+      const std::size_t cur_char_cap = char_cap_for(messages.size());
+      const std::size_t cur_comp_cap = comp_cap_for(messages.size());
+      const bool merges = !current.blocks.empty() && !current.blocks.back().is_media_gallery;
+      const std::size_t sep = (merges && !current.blocks.back().text.empty() &&
+                               current.blocks.back().text.back() != '\n')
+                                  ? 1
+                                  : 0;
+      const std::size_t used = current.total_text_chars() + sep;
+      const std::size_t room = (cur_char_cap > used) ? (cur_char_cap - used) : 0;
+      const std::size_t needed_comps = current.blocks.size() + (merges ? 0 : 1);
+
+      if ((needed_comps > cur_comp_cap) || (!current.blocks.empty() && room < kMinTextSplitChunk)) {
+        flush_current();
+        continue;
+      }
+
+      if (!state.in_fence && (text.size() - pos) <= room) {
+        append_text_block(current, text.substr(pos));
+        break;
+      }
+
+      std::string piece = take_next_markdown_chunk(text, pos, room, state, true);
+      if (!piece.empty()) {
+        if (!state.in_fence && pos < text.size()) {
+          while (!piece.empty() && (piece.back() == '\n' || piece.back() == '\r')) {
+            piece.pop_back();
+          }
+        }
+        append_text_block(current, piece);
+      }
+      if (pos < text.size()) {
+        if (!state.in_fence) {
+          while (pos < text.size() && (text[pos] == '\n' || text[pos] == '\r')) {
+            ++pos;
+          }
+        }
+        if (pos < text.size()) {
+          flush_current();
+        }
+      }
+    }
+  }
+  flush_current();
+
+  if (messages.empty()) {
+    return {DiscordComponentMessage{{DiscordComponentBlock{false, opts.empty_placeholder, {}}}}};
+  }
+
+  // Tail headroom pass (applies on final chunk, including single-message inputs when enabled).
+  if (opts.apply_tail_headroom && (opts.tail_char_headroom > 0 || opts.tail_component_headroom > 0)) {
+    for (int guard = 0; guard < 8; ++guard) {
+      const std::size_t last_idx = messages.size() - 1;
+      const std::size_t last_char_cap = char_cap_for(last_idx);
+      const std::size_t last_comp_cap = comp_cap_for(last_idx);
+      const std::size_t target_last_chars =
+          (last_char_cap > opts.tail_char_headroom) ? (last_char_cap - opts.tail_char_headroom) : 0;
+      const std::size_t target_last_comps = (last_comp_cap > opts.tail_component_headroom)
+                                                ? (last_comp_cap - opts.tail_component_headroom)
+                                                : 1;
+
+      const auto& last = messages.back();
+      const std::size_t last_chars = last.total_text_chars();
+      const std::size_t last_comps = last.blocks.size();
+      if (last_chars <= target_last_chars && last_comps <= target_last_comps) {
+        break;
+      }
+
+      // Aim to leave roughly tail_char_headroom (or enough so second <= target_last_chars)
+      // in the new final message while keeping the penultimate chunk <= last_char_cap.
+      std::size_t target_first_chars = last_char_cap;
+      if (last_chars > target_last_chars) {
+        const std::size_t min_first = last_chars - target_last_chars;
+        const std::size_t preferred_first =
+            (last_chars > opts.tail_char_headroom) ? (last_chars - opts.tail_char_headroom)
+                                                   : (last_chars / 2);
+        target_first_chars = std::min(last_char_cap, std::max(min_first, preferred_first));
+      }
+
+      std::size_t target_first_comps = last_comp_cap;
+      if (last_comps > target_last_comps) {
+        const std::size_t min_first_c = last_comps - target_last_comps;
+        const std::size_t preferred_first_c = (last_comps > opts.tail_component_headroom)
+                                                  ? (last_comps - opts.tail_component_headroom)
+                                                  : (last_comps / 2);
+        target_first_comps = std::min(last_comp_cap, std::max(min_first_c, preferred_first_c));
+      }
+
+      auto [first, second] = split_message_with_target(last, target_first_chars, target_first_comps,
+                                                       last_char_cap, last_comp_cap, max_gallery);
+      if (first.blocks.empty() || second.blocks.empty()) {
+        break;
+      }
+      if (first.total_text_chars() > last_char_cap || first.blocks.size() > last_comp_cap) {
+        break;
+      }
+
+      messages.back() = std::move(first);
+      messages.push_back(std::move(second));
+    }
+  }
+
+  return messages;
+}
+
+std::vector<DiscordComponentMessage> MarkdownTranslator::reconcile_components_for_edit(
+    std::string_view markdown, std::size_t existing_count, const GitHubToDiscordContext& ctx,
+    const ComponentsV2PackOptions& base_opts,
+    const std::vector<std::size_t>& existing_anchor_indices,
+    std::size_t overflow_prefix_reserve_bytes) {
+  ComponentsV2PackOptions tight_opts = base_opts;
+  tight_opts.apply_tail_headroom = false;
+  tight_opts.overflow_reserve_indices = existing_anchor_indices;
+  tight_opts.overflow_prefix_reserve_bytes = overflow_prefix_reserve_bytes;
+
+  ComponentsV2PackOptions headroom_opts = base_opts;
+  headroom_opts.apply_tail_headroom = true;
+  headroom_opts.overflow_reserve_indices = existing_anchor_indices;
+  headroom_opts.overflow_prefix_reserve_bytes = overflow_prefix_reserve_bytes;
+
+  auto tight = split_github_to_discord_components(markdown, ctx, tight_opts);
+  auto with_headroom = split_github_to_discord_components(markdown, ctx, headroom_opts);
+
+  if (existing_count == 0) {
+    return with_headroom;
+  }
+
+  // Case 1: Content genuinely exceeds existing_count even packed tightly -> must grow.
+  // Keep all existing anchor reserves AND reserve the first newly added chunk (existing_count).
+  if (tight.size() > existing_count) {
+    if (overflow_prefix_reserve_bytes > 0) {
+      ComponentsV2PackOptions overflow_opts = headroom_opts;
+      if (std::find(overflow_opts.overflow_reserve_indices.begin(),
+                    overflow_opts.overflow_reserve_indices.end(),
+                    existing_count) == overflow_opts.overflow_reserve_indices.end()) {
+        overflow_opts.overflow_reserve_indices.push_back(existing_count);
+      }
+      return split_github_to_discord_components(markdown, ctx, overflow_opts);
+    }
+    return with_headroom;
+  }
+
+  // Case 2: Fits tightly in existing_count -> do NOT add an extra message just for headroom.
+  if (tight.size() == existing_count) {
+    return (with_headroom.size() == existing_count) ? with_headroom : tight;
+  }
+
+  // Case 3: Shrunk (tight.size() < existing_count).
+  // Keep existing_count messages if reducing further would violate the tail headroom.
+  if (with_headroom.size() == existing_count) {
+    return with_headroom;
+  }
+  if (with_headroom.size() > existing_count) {
+    return tight;
+  }
+
+  return with_headroom;
 }
 
 std::vector<std::string> MarkdownTranslator::split_for_discord(std::string_view text,
